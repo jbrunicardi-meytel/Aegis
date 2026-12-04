@@ -23,11 +23,12 @@ import (
 	"github.com/divinelabio/aegis/internal/infra/storage"
 	"github.com/divinelabio/aegis/internal/infra/telemetry"
 	"github.com/divinelabio/aegis/internal/infra/transport"
-	"github.com/google/uuid"
 	"github.com/divinelabio/aegis/internal/sections"
+	"github.com/divinelabio/aegis/internal/sections/trafficbasic/acl"
 	"github.com/divinelabio/aegis/internal/sections/trafficbasic/blacklist"
 	"github.com/divinelabio/aegis/internal/sections/trafficbasic/connstats"
 	"github.com/divinelabio/aegis/internal/sections/trafficbasic/ratelimit"
+	"github.com/google/uuid"
 	"github.com/mitchellh/mapstructure"
 	"go.uber.org/zap"
 )
@@ -123,8 +124,8 @@ func isPaidFeatureActivated(key string, requested, currentVal interface{}) bool 
 
 type Config struct {
 	Geo       infraConfig.GeoConfig `json:"geo" mapstructure:"geo"`
-	Blacklist AddressListConfig    `json:"blacklist" mapstructure:"blacklist"`
-	Whitelist AddressListConfig    `json:"whitelist" mapstructure:"whitelist"`
+	Blacklist AddressListConfig     `json:"blacklist" mapstructure:"blacklist"`
+	Whitelist AddressListConfig     `json:"whitelist" mapstructure:"whitelist"`
 	RateLimit struct {
 		Enabled         bool                       `json:"enabled" mapstructure:"enabled"`
 		DefaultRate     int                        `json:"default_rate" mapstructure:"default_rate"`
@@ -143,6 +144,7 @@ type Config struct {
 	Connections struct {
 		Enabled bool `json:"enabled" mapstructure:"enabled"`
 	} `json:"conn_stats" mapstructure:"conn_stats"`
+	ACLPolicies acl.Config `json:"acl_policies" mapstructure:"acl_policies"`
 }
 
 type AddressListConfig struct {
@@ -174,11 +176,13 @@ type Section struct {
 	connections      *connstats.Tracker
 	geoService       *geoip.Service
 	geoBlocker       *geoip.Blocker
+	aclMatcher       *acl.Matcher
 	total            atomic.Int64
 	blocked          atomic.Int64
 	allowed          atomic.Int64
 	blacklistBlocked atomic.Int64
 	geoBlocked       atomic.Int64
+	aclBlocked       atomic.Int64
 	rateLimited      atomic.Int64
 	started          atomic.Bool
 	stopChan         chan struct{}
@@ -224,8 +228,22 @@ func (s *Section) Description() string {
 func (s *Section) Icon() string { return "shield-check" }
 
 func (s *Section) Init(input sections.SectionConfig) error {
+	config, err := s.decodeConfig(input.Settings)
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.enabled, s.protection = input.Enabled, input.ProtectionLevel
+	s.apply(config, cloneMap(input.Settings))
+	return nil
+}
+
+// decodeConfig decodes and validates settings without mutating the section, so
+// callers can validate a candidate configuration before persisting it.
+func (s *Section) decodeConfig(inputSettings map[string]interface{}) (Config, error) {
 	config := defaultConfig()
-	settings := cloneMap(input.Settings)
+	settings := cloneMap(inputSettings)
 	if rl, ok := settings["rate_limit"]; ok && settings["ratelimit"] == nil {
 		settings["ratelimit"] = rl
 	}
@@ -241,19 +259,15 @@ func (s *Section) Init(input sections.SectionConfig) error {
 		),
 	})
 	if err != nil {
-		return err
+		return Config{}, err
 	}
 	if err := decoder.Decode(settings); err != nil {
-		return err
+		return Config{}, err
 	}
 	if err := validate(config); err != nil {
-		return err
+		return Config{}, err
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.enabled, s.protection = input.Enabled, input.ProtectionLevel
-	s.apply(config, cloneMap(input.Settings))
-	return nil
+	return config, nil
 }
 
 func trafficBasicStringToTimeHook() mapstructure.DecodeHookFuncType {
@@ -350,6 +364,9 @@ func (s *Section) UpdateConfig(input sections.SectionConfig) error {
 			input.Settings[key] = currentVal
 		}
 	}
+	if _, err := s.decodeConfig(input.Settings); err != nil {
+		return err
+	}
 	if s.persist != nil {
 		if err := s.persist(SectionID, input); err != nil {
 			return err
@@ -383,6 +400,7 @@ func (s *Section) apply(config Config, settings map[string]interface{}) {
 	})
 	s.connections = connstats.New(connstats.Config{Enabled: config.Connections.Enabled})
 	s.geoBlocker = geoip.NewBlocker(policyConfig(config.Geo))
+	s.aclMatcher = acl.New(config.ACLPolicies)
 }
 
 func buildAddressList(config AddressListConfig) *blacklist.Blacklist {
@@ -428,6 +446,9 @@ func validate(config Config) error {
 	}
 	if err := validateAddressList(config.Whitelist, "whitelist"); err != nil {
 		return err
+	}
+	if err := acl.Validate(config.ACLPolicies); err != nil {
+		return fmt.Errorf("acl_policies: %w", err)
 	}
 	policy := &infraConfig.RouteCountryPolicy{Enabled: config.Geo.Enabled, AllowCountries: config.Geo.AllowCountries, BlockCountries: config.Geo.BlockCountries, Groups: append(append([]string{}, config.Geo.Groups...), config.Geo.Regions...), Exceptions: config.Geo.Exceptions}
 	if err := infraConfig.ValidateRouteCountryPolicy(policy); err != nil {
@@ -494,6 +515,7 @@ func (s *Section) Middleware(next http.Handler) http.Handler {
 
 		s.mu.RLock()
 		list, limiter, tracker, geoBlocker := s.blacklist, s.limiter, s.connections, s.geoBlocker
+		aclMatcher := s.aclMatcher
 		s.mu.RUnlock()
 		tracker.TrackConnection(r.RemoteAddr)
 		defer tracker.ReleaseConnection(r.RemoteAddr)
@@ -523,6 +545,32 @@ func (s *Section) Middleware(next http.Handler) http.Handler {
 				s.logTrafficDecision(r, "geo_block", "block", "traffic-geo-policy", "Country Policy", reason, clientIP, country, http.StatusForbidden, 10)
 				if !transport.WriteConfiguredErrorPage(w, r, http.StatusForbidden) {
 					http.Error(w, "Access denied by country policy", http.StatusForbidden)
+				}
+				return
+			}
+		}
+
+		if aclMatcher != nil {
+			decision := aclMatcher.Evaluate(acl.NormalizeHost(r.Host), r.URL.Path, clientIP, country, geoData.State == requestctx.GeoKnown)
+			if decision.GeoUnavailable {
+				s.logger.Debug("acl_country_geo_unavailable",
+					zap.String("policy_id", decision.PolicyID),
+					zap.String("host", r.Host),
+					zap.String("path", r.URL.Path),
+				)
+			}
+			if decision.Blocked {
+				s.blocked.Add(1)
+				s.aclBlocked.Add(1)
+				w.Header().Set("X-Aegis-Traffic", "acl-blocked")
+				ruleID := "traffic-acl:" + decision.PolicyID
+				ruleName := decision.PolicyName
+				if strings.TrimSpace(ruleName) == "" {
+					ruleName = "ACL Policy"
+				}
+				s.logTrafficDecision(r, "acl_policies", "block", ruleID, ruleName, decision.Reason, clientIP, country, http.StatusForbidden, 12)
+				if !transport.WriteConfiguredErrorPage(w, r, http.StatusForbidden) {
+					http.Error(w, "Access denied", http.StatusForbidden)
 				}
 				return
 			}
@@ -677,6 +725,7 @@ func (s *Section) Stats() sections.SectionStats {
 			"rate_limited":       s.rateLimited.Load(),
 			"blacklist_blocked":  s.blacklistBlocked.Load(),
 			"geo_blocked":        s.geoBlocked.Load(),
+			"acl_blocked":        s.aclBlocked.Load(),
 		},
 	}
 }
@@ -697,6 +746,7 @@ func (s *Section) GetConfigSchema() sections.ConfigSchema {
 		{ID: "geo", Name: "Geo-blocking", Fields: []sections.ConfigField{{ID: "geo_enabled", Key: "geo.enabled", Label: "Enable Geo-blocking", Type: sections.ConfigTypeToggle, Default: false}, {ID: "allow_countries", Key: "geo.allow_countries", Label: "Allowed countries", Type: sections.ConfigTypeTags, Default: []string{}}, {ID: "block_countries", Key: "geo.block_countries", Label: "Blocked countries", Type: sections.ConfigTypeTags, Default: []string{}}}},
 		{ID: "blacklist", Name: "Manual blacklist", Fields: []sections.ConfigField{{ID: "blacklist_enabled", Key: "blacklist.enabled", Label: "Enable blacklist", Type: sections.ConfigTypeToggle, Default: true}, {ID: "blacklist_ips", Key: "blacklist.ips", Label: "Blocked IPs", Type: sections.ConfigTypeIPList, Default: []string{}}}},
 		{ID: "ratelimit", Name: "Rate limiting", Fields: []sections.ConfigField{{ID: "ratelimit_enabled", Key: "ratelimit.enabled", Label: "Enable rate limiting", Type: sections.ConfigTypeToggle, Default: true}, {ID: "default_rate", Key: "ratelimit.default_rate", Label: "Requests per window", Type: sections.ConfigTypeNumber, Default: 60, Min: 1}, {ID: "window", Key: "ratelimit.window", Label: "Window", Type: sections.ConfigTypeDuration, Default: "1s"}}},
+		{ID: "acl_policies", Name: "ACL policies", Fields: []sections.ConfigField{{ID: "acl_policies_enabled", Key: "acl_policies.enabled", Label: "Enable ACL policies", Type: sections.ConfigTypeToggle, Default: false}}},
 	}}
 }
 
@@ -865,7 +915,6 @@ func (s *Section) handleCTIFeedRefresh(w http.ResponseWriter, r *http.Request) {
 	s.handleUnifiedThreatFeed(w, r)
 }
 
-
 func (s *Section) handleCapabilities(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		w.WriteHeader(http.StatusMethodNotAllowed)
@@ -879,6 +928,7 @@ func (s *Section) handleCapabilities(w http.ResponseWriter, r *http.Request) {
 			"geo":                {"available": true, "configurable": true, "tier": "community"},
 			"ratelimit":          {"available": true, "configurable": true, "tier": "community"},
 			"conn_stats":         {"available": true, "configurable": true, "tier": "community"},
+			"acl_policies":       {"available": true, "configurable": true, "tier": "community"},
 			"reputation":         {"available": false, "configurable": false, "tier": "professional"},
 			"application_flood":  {"available": false, "configurable": false, "tier": "professional", "layer": "http"},
 			"network_layer":      {"available": false, "configurable": false, "tier": "external_integration_required", "reason": "Network and L4 mitigation must be supplied by an upstream edge provider."},
@@ -933,7 +983,8 @@ func (s *Section) handleConfig(w http.ResponseWriter, r *http.Request) {
 		allowed := map[string]bool{
 			"enabled": true, "protection_level": true, "blacklist": true, "whitelist": true, "geo": true,
 			"ratelimit": true, "rate_limit": true, "conn_stats": true, "connections": true,
-			"control": true, "priority": true, "ddos": true,
+			"acl_policies": true,
+			"control":      true, "priority": true, "ddos": true,
 			// Preserve the explicit entitlement error for known paid-only keys.
 			"reputation": true, "application_flood": true, "trusted_exceptions": true, "challenge": true,
 		}

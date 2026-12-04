@@ -28,6 +28,9 @@ import type {
   TrafficOperations,
   TrafficGeoConfig,
   TrafficGeoStatus,
+  AclCriteria,
+  AclPolicy,
+  AclPoliciesConfig,
   IPBlacklistConfig,
   IPWhitelistConfig,
   BlockedIPStatus,
@@ -285,11 +288,78 @@ export type TrafficSectionTarget =
   | 'blacklist'
   | 'whitelist'
   | 'geo'
+  | 'acl_policies'
   | 'ratelimit'
   | 'reputation'
   | 'application_flood'
   | 'trusted_exceptions'
   | 'full';
+
+function normalizeAclStringList(value: any, dedupe = false): string[] {
+  if (!Array.isArray(value)) return [];
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const item of value) {
+    const text = String(item ?? '').trim();
+    if (!text) continue;
+    if (dedupe) {
+      if (seen.has(text)) continue;
+      seen.add(text);
+    }
+    result.push(text);
+  }
+  return result;
+}
+
+function normalizeAclCountryList(value: any): string[] {
+  if (!Array.isArray(value)) return [];
+  return Array.from(
+    new Set(
+      value
+        .map((item: any) => String(item ?? '').trim().toUpperCase())
+        .filter((code: string) => /^[A-Z]{2}$/.test(code))
+    )
+  ).sort();
+}
+
+export function normalizeAclCriteria(input: any): AclCriteria {
+  const raw = input && typeof input === 'object' ? input : {};
+  const result: AclCriteria = {};
+  const countries = normalizeAclCountryList(raw.countries);
+  if (countries.length > 0) result.countries = countries;
+  const urls = normalizeAclStringList(raw.urls);
+  if (urls.length > 0) result.urls = urls;
+  const ips = normalizeAclStringList(raw.ips, true);
+  if (ips.length > 0) result.ips = ips;
+  return result;
+}
+
+export function normalizeAclPoliciesConfig(input: any): AclPoliciesConfig {
+  const raw = input && typeof input === 'object' ? input : {};
+  const policies = (Array.isArray(raw.policies) ? raw.policies : [])
+    .map((policy: any, idx: number): AclPolicy | null => {
+      const hosts = normalizeAclStringList(policy?.hosts, true);
+      if (hosts.length === 0) return null;
+      const id = String(policy?.id ?? '').trim() || `acl-policy-${idx + 1}`;
+      const name = policy?.name ? String(policy.name).trim() : '';
+      const description = policy?.description ? String(policy.description).trim() : '';
+      const normalized: AclPolicy = {
+        id,
+        enabled: policy?.enabled !== false,
+        hosts,
+        block: normalizeAclCriteria(policy?.block),
+      };
+      if (name) normalized.name = name;
+      if (description) normalized.description = description;
+      if (policy?.exceptions && typeof policy.exceptions === 'object') {
+        const exceptions = normalizeAclCriteria(policy.exceptions);
+        if (Object.keys(exceptions).length > 0) normalized.exceptions = exceptions;
+      }
+      return normalized;
+    })
+    .filter((policy: AclPolicy | null): policy is AclPolicy => policy !== null);
+  return { enabled: Boolean(raw.enabled), policies };
+}
 
 export function normalizeTrafficConfigForSave(
   existingConfig: Record<string, any>,
@@ -461,6 +531,15 @@ export function normalizeTrafficConfigForSave(
     unknown_action: unknownAction,
     cache_ttl: rawGeo.cache_ttl || '24h',
   };
+
+  const rawAclPolicies = raw.acl_policies;
+  if (rawAclPolicies && typeof rawAclPolicies === 'object') {
+    const normalizedAcl = normalizeAclPoliciesConfig(rawAclPolicies);
+    payload.acl_policies = {
+      enabled: normalizedAcl.enabled,
+      policies: normalizedAcl.policies,
+    };
+  }
 
   const rawRl = raw.ratelimit || raw.rate_limit || {};
   const mapKeyBy = (k: any): 'ip' | 'ip_ua' | 'cookie' | 'token' => {
@@ -708,6 +787,7 @@ export function normalizeTrafficConfigForSave(
     (targetSection === 'blacklist' ||
       targetSection === 'whitelist' ||
       targetSection === 'geo' ||
+      targetSection === 'acl_policies' ||
       targetSection === 'ratelimit' ||
       targetSection === 'full')
   ) {
@@ -3933,6 +4013,22 @@ export const apiService = {
 
   async saveTrafficGeoConfig(geoConfig: TrafficGeoConfig): Promise<boolean> {
     return await this.saveTrafficControlFullConfig({ geo: geoConfig }, 'geo');
+  },
+
+  async getAclPoliciesConfig(): Promise<AclPoliciesConfig | null> {
+    try {
+      const res = await apiFetch('/api/sections/traffic_control/config');
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = await res.json();
+      return normalizeAclPoliciesConfig(data?.acl_policies);
+    } catch (err) {
+      console.warn('API getAclPoliciesConfig error:', err);
+      return null;
+    }
+  },
+
+  async saveAclPoliciesConfig(aclConfig: AclPoliciesConfig): Promise<boolean> {
+    return await this.saveTrafficControlFullConfig({ acl_policies: aclConfig }, 'acl_policies');
   },
 
   async getIPBlacklistConfig(): Promise<IPBlacklistConfig> {

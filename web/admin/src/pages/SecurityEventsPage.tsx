@@ -1167,7 +1167,14 @@ export const SecurityEventsPage: React.FC<SecurityEventsPageProps> = ({ onNaviga
                               <EventRequestCell method={evt.method} path={evt.path} />
                             </TableCell>
                             <TableCell style={{ minWidth: '200px' }}>
-                              <EventRuleCell rule={evt.rule_name} id={evt.rule_id} />
+                              <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                                <EventRuleCell rule={evt.rule_name} id={evt.rule_id} />
+                                {evt.category === 'acl_policies' && (
+                                  <Tag type="magenta" size="sm">
+                                    ACL Policy
+                                  </Tag>
+                                )}
+                              </div>
                             </TableCell>
                             <TableCell style={{ width: '110px' }}>
                               <EventActionBadge action={evt.action} />

@@ -1006,6 +1006,7 @@ export type NavItemKey =
   | 'traffic-whitelist'
   | 'traffic-reputation'
   | 'traffic-geo'
+  | 'traffic-acl'
   | 'traffic-ddos'
   | 'traffic-priority'
   | 'app-security'
@@ -1185,6 +1186,27 @@ export interface TrafficGeoStatus {
     cache_hits?: number;
     cache_misses?: number;
   };
+}
+
+export interface AclCriteria {
+  countries?: string[];
+  urls?: string[];
+  ips?: string[];
+}
+
+export interface AclPolicy {
+  id: string;
+  name?: string;
+  description?: string;
+  enabled: boolean;
+  hosts: string[];
+  block: AclCriteria;
+  exceptions?: AclCriteria;
+}
+
+export interface AclPoliciesConfig {
+  enabled: boolean;
+  policies: AclPolicy[];
 }
 
 export interface IPBlacklistEntry {

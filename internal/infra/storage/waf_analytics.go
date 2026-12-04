@@ -21,19 +21,19 @@ type WAFAnalyticsQuery struct {
 	// Section scopes an analytics query to one of the allowed sections. Sections
 	// is internal-only and lets the shared dashboard aggregate its security
 	// event sources without changing individual section dashboards.
-	Section      string
-	Sections     []string
-	Action       string
-	Category     string
-	RuleID       string
-	IP           string
-	Path         string
-	Method       string
-	Host         string
-	Country      string
-	Status       string
-	Severity     string
-	MatchedField string
+	Section         string
+	Sections        []string
+	Action          string
+	Category        string
+	RuleID          string
+	IP              string
+	Path            string
+	Method          string
+	Host            string
+	Country         string
+	Status          string
+	Severity        string
+	MatchedField    string
 	UserAgent       string
 	UserAgentFamily string
 	RequestID       string
@@ -1400,6 +1400,8 @@ func formatWAFCategoryLabel(category string) string {
 		return "Scanner Detection"
 	case "path_traversal":
 		return "Path Traversal"
+	case "acl_policies":
+		return "ACL Policy"
 	default:
 		return strings.Title(strings.ReplaceAll(category, "_", " "))
 	}

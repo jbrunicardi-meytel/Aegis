@@ -12,6 +12,7 @@ import {
   Star,
   Activity,
   Network_3,
+  Rule,
 } from '@carbon/icons-react';
 import {
   PageHeader,
@@ -91,6 +92,16 @@ export const TrafficControlOverviewPage: React.FC<TrafficControlOverviewPageProp
       navKey: 'traffic-geo' as NavItemKey,
     },
     {
+      id: 'acl',
+      title: 'ACL Policies',
+      description: 'Block by country, URL, or IP across selected hosts with per-criterion exceptions.',
+      icon: Rule,
+      enabled: false,
+      available: true,
+      readiness: undefined as string | undefined,
+      navKey: 'traffic-acl' as NavItemKey,
+    },
+    {
       id: 'reputation',
       title: 'IP Reputation Policy',
       description: 'Score client risk using live threat intelligence feeds.',
@@ -157,6 +168,7 @@ export const TrafficControlOverviewPage: React.FC<TrafficControlOverviewPageProp
 
         const flood = fullConfig.application_flood || fullConfig.ddos || {};
         const geo = fullConfig.geo || {};
+        const acl = fullConfig.acl_policies || {};
         const rep = fullConfig.reputation || {};
         const exceptions = Array.isArray(fullConfig.trusted_exceptions)
           ? fullConfig.trusted_exceptions
@@ -205,6 +217,16 @@ export const TrafficControlOverviewPage: React.FC<TrafficControlOverviewPageProp
             available: feat.geo?.available !== false,
             readiness: readiness.geo,
             navKey: 'traffic-geo',
+          },
+          {
+            id: 'acl',
+            title: 'ACL Policies',
+            description: 'Block by country, URL, or IP across selected hosts with per-criterion exceptions.',
+            icon: Rule,
+            enabled: Boolean(acl.enabled),
+            available: feat.acl_policies?.available !== false,
+            readiness: readiness.acl_policies,
+            navKey: 'traffic-acl',
           },
           {
             id: 'reputation',
