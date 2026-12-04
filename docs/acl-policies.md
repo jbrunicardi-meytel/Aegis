@@ -1,6 +1,6 @@
 # ACL Policies (Traffic Control)
 
-ACL Policies is a Traffic Control section that blocks incoming requests before they reach your upstream services. Each ACL (access control list) is scoped to a set of hosts and blocks a request when it matches a **country**, a **URL path**, or a **client IP**. Every criterion supports its own independent exceptions.
+ACL Policies is a Traffic Control section that blocks incoming requests before they reach your upstream services. Each ACL (access control list) is scoped to a set of hosts and blocks a request when it matches a **country**, a **URL path**, or a **client IP**. Every criterion supports its own composite exceptions, which can combine country, URL, and IP conditions.
 
 ACL Policies are available in the Community Edition and are managed from the web console under **Traffic Control → ACL Policies**.
 
@@ -44,7 +44,7 @@ Define what gets blocked. Each criterion has its own input and its own **Add Exc
 - **Block URLs** — add path patterns such as `/wp-admin*` or `/xmlrpc.php`.
 - **Block IPs** — add single addresses or CIDR ranges in the same list, for example `203.0.113.10` or `10.0.0.0/8`.
 
-Exceptions are added the same way, one list per criterion. See [Exceptions are scoped per criterion](#exceptions-are-scoped-per-criterion) for what an exception does and does not exempt.
+Exceptions are added per criterion. Each exception can combine countries, URLs, and IPs; it only applies to the block criterion it belongs to. See [Exceptions are scoped per criterion](#exceptions-are-scoped-per-criterion) for the matching rules.
 
 ### Applied on
 
@@ -86,9 +86,19 @@ Example configuration:
           "ips": ["203.0.113.10", "10.0.0.0/8"]
         },
         "exceptions": {
-          "countries": ["ES"],
-          "urls": ["/wp-admin/health*"],
-          "ips": ["192.168.1.10"]
+          "countries": [
+            {
+              "countries": ["ES"],
+              "urls": ["/wp-admin/health*"],
+              "ips": ["192.168.1.0/24"]
+            }
+          ],
+          "urls": [
+            { "ips": ["203.0.113.10"] }
+          ],
+          "ips": [
+            { "countries": ["ES"] }
+          ]
         }
       }
     ]
@@ -111,7 +121,13 @@ Example configuration:
 | `policies[].block.countries` | array | No | Two-letter country codes (uppercased on save). At most 256 entries. |
 | `policies[].block.urls` | array | No | Path globs, each starting with `/` and at most 512 characters. At most 256 entries. |
 | `policies[].block.ips` | array | No | IPv4/IPv6 addresses and CIDR ranges mixed in the same list. At most 256 entries. |
-| `policies[].exceptions` | object | No | Exception criteria with the same shape as `block`. Each criterion only exempts its own block list. |
+| `policies[].exceptions` | object | No | Per-criterion exception lists: `countries`, `urls`, `ips`. Each list is evaluated only when its matching block criterion fires. |
+| `policies[].exceptions.countries[]` | object | No | Composite exception for the **country** block. Fields: `countries`, `urls`, `ips`; any non-empty field can match (OR). At most 256 entries. |
+| `policies[].exceptions.urls[]` | object | No | Composite exception for the **URL** block. Same fields and OR semantics. At most 256 entries. |
+| `policies[].exceptions.ips[]` | object | No | Composite exception for the **IP** block. Same fields and OR semantics. At most 256 entries. |
+| Exception entry fields | array | No | `countries` (A-Z×2), `urls` (`/…` globs, ≤512 chars), `ips` (IPv4/IPv6 or CIDR). At least one field is required per entry; each field accepts at most 256 values. |
+
+An exception entry matches when **any** of its non-empty fields matches (country OR URL OR IP). Several entries in the same list are combined with OR. Documents saved with the previous flat exception arrays are accepted and normalized automatically when loaded; the stored document is rewritten with the new shape on the next save.
 
 Invalid configurations are rejected by validation (both in the console and via the API). The previous `url_block` configuration key is no longer accepted and is rejected with HTTP 400.
 
@@ -149,13 +165,17 @@ Within a policy, the three criteria are independent and combined with OR. Criter
 
 ### Exceptions are scoped per criterion
 
-An exception only exempts the *same* criterion's block list:
+Each block criterion has its own exception list, and an exception is only consulted when **that** criterion fires:
 
-- A URL exception never exempts traffic from a country or IP block.
-- An IP exception never exempts traffic from a country or URL block.
-- A country exception never exempts traffic from a URL or IP block.
+- `exceptions.countries` is evaluated only when the country block matches.
+- `exceptions.urls` is evaluated only when the URL block matches.
+- `exceptions.ips` is evaluated only when the IP block matches.
 
-For example, with `block.ips: ["10.0.0.0/8"]` and `exceptions.ips: ["10.20.0.5"]`, that single address is exempt from the IP block — but it is still subject to the same policy's country and URL blocks, and to other policies.
+Within an exception list, each entry can combine **country, URL, and IP conditions**. The entry matches when any of its non-empty fields matches (OR), and several entries are combined with OR. A matching entry clears **only** the criterion it belongs to: the rest of the criteria in the same ACL are still evaluated, and later ACLs are still evaluated too. It does not bypass the whole ACL or the whole ACL chain.
+
+For example, with `block.ips: ["10.0.0.0/8"]` and `exceptions.ips: [{ "ips": ["10.20.0.5"] }]`, that single address is exempt from the IP block — but it is still subject to the same policy's country and URL blocks, and to other policies. Likewise, an exception under `exceptions.urls` such as `{ "countries": ["ES"], "ips": ["203.0.113.10"] }` exempts matching Spanish clients or the listed IP from the **URL** block only; it does not clear a country or IP block.
+
+When the client country cannot be resolved, a country condition inside an exception does not match (it cannot be confirmed). URL and IP conditions in the same entry are still evaluated.
 
 ### Multiple policies and ordering
 
@@ -221,7 +241,9 @@ The event also carries the standard request context: host, method, path, client 
 |-------|-------|
 | Policies per section | 100 |
 | Hosts per policy | 64 |
-| Entries per criteria list (block or exception) | 256 |
+| Entries per block list | 256 |
+| Exception entries per criterion | 256 |
+| Values per field inside an exception entry | 256 |
 | URL pattern length | 512 characters |
 | Policy `id` | Required, unique, at most 64 characters |
 | Policy `name` | 128 characters |
@@ -247,6 +269,7 @@ Exceeding any limit causes validation to fail with a descriptive 400 response; n
 - **Country fail-open.** Unknown or unresolvable geography never triggers a country block (see [Country matching and fail-open](#country-matching-and-fail-open)). URL and IP criteria are unaffected.
 - **Host scoping depends on Host-based routing.** Policies match the request's `Host` header. If requests reach Aegis with an unexpected `Host` value — or if your deployment does not route by hostname — host scoping may not behave as expected.
 - **No regex.** URL matching is glob-based only (`path.Match` semantics plus trailing-`*` prefix matching). There is no regular expression support and no query string matching.
+- **Exceptions are per criterion.** An exception under `exceptions.urls` only clears the URL block; it does not clear a country or IP block, and vice versa. A matching exception also does not skip later ACLs.
 - **Case-insensitive by design.** URL patterns cannot distinguish casing; `/Admin` and `/admin` are equivalent.
 - **Path normalization is part of matching.** Both the raw and the cleaned path are evaluated, so a pattern can match a request whose literal path differs from what the origin sees.
 - **Events are written to `section_events`.** ACL blocks share the existing Traffic Control event storage and its retention; plan event storage capacity accordingly.
@@ -270,7 +293,9 @@ Block admin probes on one site, keep the common AJAX endpoint reachable, and exe
     "urls": ["/wp-admin*", "/xmlrpc.php"]
   },
   "exceptions": {
-    "urls": ["/wp-admin/admin-ajax*", "/wp-admin/health*"]
+    "urls": [
+      { "urls": ["/wp-admin/admin-ajax*", "/wp-admin/health*"] }
+    ]
   }
 }
 ```
@@ -291,12 +316,41 @@ Block an abusive network on every host, but let a monitoring host through:
     "ips": ["198.51.100.0/24", "2001:db8:abcd::/64"]
   },
   "exceptions": {
-    "ips": ["198.51.100.7"]
+    "ips": [
+      { "ips": ["198.51.100.7"] }
+    ]
   }
 }
 ```
 
 `198.51.100.7` is exempt from this IP block only. If a policy also blocked countries or URLs, the exception would not clear those.
+
+### Composite exception attached to a URL block
+
+Clear a URL block for a country, a corporate range, or a health path, in one exception entry:
+
+```json
+{
+  "id": "policy-composite-exception",
+  "name": "Protect internal paths with composite exception",
+  "enabled": true,
+  "hosts": ["api.example.com"],
+  "block": {
+    "urls": ["/internal*"]
+  },
+  "exceptions": {
+    "urls": [
+      {
+        "countries": ["ES"],
+        "ips": ["10.0.0.0/8"],
+        "urls": ["/internal/health*"]
+      }
+    ]
+  }
+}
+```
+
+Any request that matches one of the three exception conditions is exempt from the URL block. Because the exception is under `exceptions.urls`, it does not clear a country or IP block configured in the same policy.
 
 ### Block a country's traffic
 
@@ -312,7 +366,7 @@ Block an abusive network on every host, but let a monitoring host through:
 }
 ```
 
-Traffic from `RU` to `shop.example.com` gets a 403 with reason `acl_country_blocked`. Traffic whose country cannot be resolved is **not** blocked by this policy (fail-open) — keep that in mind when MMDB loading is uncertain. A country exception (`exceptions.countries`) would cancel the block for that specific country code within this policy.
+Traffic from `RU` to `shop.example.com` gets a 403 with reason `acl_country_blocked`. Traffic whose country cannot be resolved is **not** blocked by this policy (fail-open) — keep that in mind when MMDB loading is uncertain. An entry under `exceptions.countries` (for example `{ "countries": ["ES"] }`) cancels the country block for that specific country code within this policy.
 
 ### Combine criteria in one policy
 

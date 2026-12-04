@@ -5,9 +5,11 @@
 // country, URL and IP order and the first blocking criterion decides the
 // reason. Policies are evaluated in list order and the first block wins.
 //
-// Exceptions are scoped to their own criterion: a URL exception never exempts a
-// country or IP match, and vice versa. Country evaluation fails open when the
-// client geography is unknown, so URL and IP criteria still run.
+// Exceptions are scoped to the criterion that fired: an entry listed under
+// exceptions.countries is only consulted for a country block, and likewise for
+// URLs and IPs. Each exception entry may combine countries, URLs and IPs and
+// matches when any non-empty field matches. Country evaluation fails open when
+// the client geography is unknown, so URL and IP criteria still run.
 package acl
 
 import (
@@ -45,17 +47,33 @@ type Config struct {
 // Policy is a single ACL policy. Hosts is required and accepts "*", exact
 // hostnames, or "*.domain" subdomain patterns.
 type Policy struct {
-	ID          string   `json:"id" mapstructure:"id"`
-	Name        string   `json:"name,omitempty" mapstructure:"name"`
-	Description string   `json:"description,omitempty" mapstructure:"description"`
-	Enabled     bool     `json:"enabled" mapstructure:"enabled"`
-	Hosts       []string `json:"hosts" mapstructure:"hosts"`
-	Block       Criteria `json:"block" mapstructure:"block"`
-	Exceptions  Criteria `json:"exceptions,omitempty" mapstructure:"exceptions"`
+	ID          string       `json:"id" mapstructure:"id"`
+	Name        string       `json:"name,omitempty" mapstructure:"name"`
+	Description string       `json:"description,omitempty" mapstructure:"description"`
+	Enabled     bool         `json:"enabled" mapstructure:"enabled"`
+	Hosts       []string     `json:"hosts" mapstructure:"hosts"`
+	Block       Criteria     `json:"block" mapstructure:"block"`
+	Exceptions  ExceptionSet `json:"exceptions,omitempty" mapstructure:"exceptions"`
 }
 
-// Criteria is a set of block or exception conditions.
+// Criteria is a set of block conditions.
 type Criteria struct {
+	Countries []string `json:"countries,omitempty" mapstructure:"countries"`
+	URLs      []string `json:"urls,omitempty" mapstructure:"urls"`
+	IPs       []string `json:"ips,omitempty" mapstructure:"ips"`
+}
+
+// ExceptionSet holds the exceptions for each block criterion. A list is only
+// consulted when the criterion it belongs to fires.
+type ExceptionSet struct {
+	Countries []ExceptionEntry `json:"countries,omitempty" mapstructure:"countries"`
+	URLs      []ExceptionEntry `json:"urls,omitempty" mapstructure:"urls"`
+	IPs       []ExceptionEntry `json:"ips,omitempty" mapstructure:"ips"`
+}
+
+// ExceptionEntry combines country, URL and IP conditions. It matches when any
+// of its non-empty fields matches.
+type ExceptionEntry struct {
 	Countries []string `json:"countries,omitempty" mapstructure:"countries"`
 	URLs      []string `json:"urls,omitempty" mapstructure:"urls"`
 	IPs       []string `json:"ips,omitempty" mapstructure:"ips"`
@@ -91,10 +109,16 @@ type compiledPolicy struct {
 	blockIPs       map[string]struct{}
 	blockNets      []*net.IPNet
 
-	exceptCountries map[string]struct{}
-	exceptURLs      []string
-	exceptIPs       map[string]struct{}
-	exceptNets      []*net.IPNet
+	exceptCountries []compiledExceptionEntry
+	exceptURLs      []compiledExceptionEntry
+	exceptIPs       []compiledExceptionEntry
+}
+
+type compiledExceptionEntry struct {
+	countries map[string]struct{}
+	urls      []string
+	ips       map[string]struct{}
+	nets      []*net.IPNet
 }
 
 // New compiles cfg into a Matcher. Invalid entries are ignored; callers are
@@ -103,14 +127,12 @@ func New(cfg Config) *Matcher {
 	matcher := &Matcher{enabled: cfg.Enabled, policies: make([]compiledPolicy, 0, len(cfg.Policies))}
 	for _, policy := range cfg.Policies {
 		compiled := compiledPolicy{
-			id:              strings.TrimSpace(policy.ID),
-			name:            strings.TrimSpace(policy.Name),
-			enabled:         policy.Enabled,
-			exactHosts:      map[string]struct{}{},
-			blockCountries:  map[string]struct{}{},
-			blockIPs:        map[string]struct{}{},
-			exceptCountries: map[string]struct{}{},
-			exceptIPs:       map[string]struct{}{},
+			id:             strings.TrimSpace(policy.ID),
+			name:           strings.TrimSpace(policy.Name),
+			enabled:        policy.Enabled,
+			exactHosts:     map[string]struct{}{},
+			blockCountries: map[string]struct{}{},
+			blockIPs:       map[string]struct{}{},
 		}
 		for _, raw := range policy.Hosts {
 			if strings.TrimSpace(raw) == "*." {
@@ -129,7 +151,9 @@ func New(cfg Config) *Matcher {
 			}
 		}
 		compileCriteria(policy.Block, &compiled.blockCountries, &compiled.blockURLs, &compiled.blockIPs, &compiled.blockNets)
-		compileCriteria(policy.Exceptions, &compiled.exceptCountries, &compiled.exceptURLs, &compiled.exceptIPs, &compiled.exceptNets)
+		compiled.exceptCountries = compileExceptionEntries(policy.Exceptions.Countries)
+		compiled.exceptURLs = compileExceptionEntries(policy.Exceptions.URLs)
+		compiled.exceptIPs = compileExceptionEntries(policy.Exceptions.IPs)
 		matcher.policies = append(matcher.policies, compiled)
 	}
 	return matcher
@@ -147,7 +171,38 @@ func compileCriteria(criteria Criteria, countries *map[string]struct{}, urls *[]
 			*urls = append(*urls, url)
 		}
 	}
-	for _, raw := range criteria.IPs {
+	compileIPs(criteria.IPs, ipSet, nets)
+}
+
+func compileExceptionEntries(entries []ExceptionEntry) []compiledExceptionEntry {
+	if len(entries) == 0 {
+		return nil
+	}
+	compiled := make([]compiledExceptionEntry, 0, len(entries))
+	for _, entry := range entries {
+		item := compiledExceptionEntry{
+			countries: map[string]struct{}{},
+			ips:       map[string]struct{}{},
+		}
+		for _, raw := range entry.Countries {
+			code := strings.ToUpper(strings.TrimSpace(raw))
+			if validCountry(code) {
+				item.countries[code] = struct{}{}
+			}
+		}
+		for _, raw := range entry.URLs {
+			if url := strings.TrimSpace(raw); url != "" {
+				item.urls = append(item.urls, url)
+			}
+		}
+		compileIPs(entry.IPs, &item.ips, &item.nets)
+		compiled = append(compiled, item)
+	}
+	return compiled
+}
+
+func compileIPs(values []string, ipSet *map[string]struct{}, nets *[]*net.IPNet) {
+	for _, raw := range values {
 		value := strings.TrimSpace(raw)
 		if ip := net.ParseIP(value); ip != nil {
 			(*ipSet)[ip.String()] = struct{}{}
@@ -197,7 +252,7 @@ func Validate(cfg Config) error {
 		if err := validateCriteria(policy.Block, index); err != nil {
 			return err
 		}
-		if err := validateCriteria(policy.Exceptions, index); err != nil {
+		if err := validateExceptionSet(policy.Exceptions, index); err != nil {
 			return err
 		}
 	}
@@ -283,6 +338,35 @@ func validateCriteria(criteria Criteria, index int) error {
 	return nil
 }
 
+func validateExceptionSet(set ExceptionSet, index int) error {
+	if err := validateExceptionEntries(set.Countries, "countries", index); err != nil {
+		return err
+	}
+	if err := validateExceptionEntries(set.URLs, "urls", index); err != nil {
+		return err
+	}
+	return validateExceptionEntries(set.IPs, "ips", index)
+}
+
+func validateExceptionEntries(entries []ExceptionEntry, criterion string, index int) error {
+	if len(entries) > maxEntriesPerList {
+		return fmt.Errorf("policy %d: at most %d exception %s entries are supported", index, maxEntriesPerList, criterion)
+	}
+	for entryIndex, entry := range entries {
+		if len(entry.Countries) == 0 && len(entry.URLs) == 0 && len(entry.IPs) == 0 {
+			return fmt.Errorf("policy %d: exception %s entry %d must have at least one field", index, criterion, entryIndex)
+		}
+		if err := validateCriteria(Criteria{
+			Countries: entry.Countries,
+			URLs:      entry.URLs,
+			IPs:       entry.IPs,
+		}, index); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // Evaluate returns the first blocking decision for the request. geoKnown
 // reports whether country was resolved from a known geo result.
 func (m *Matcher) Evaluate(host, requestPath, clientIP, country string, geoKnown bool) Decision {
@@ -308,20 +392,20 @@ func (m *Matcher) Evaluate(host, requestPath, clientIP, country string, geoKnown
 					decision.PolicyName = policy.name
 				}
 			} else if _, blocked := policy.blockCountries[countryCode]; blocked {
-				if _, exempt := policy.exceptCountries[countryCode]; !exempt {
+				if !matchesExceptionEntry(policy.exceptCountries, countryCode, geoKnown, requestPath, ip) {
 					return policy.blockedDecision(ReasonCountry, decision.GeoUnavailable)
 				}
 			}
 		}
 
 		if len(policy.blockURLs) > 0 && matchesAnyGlob(policy.blockURLs, requestPath) {
-			if !matchesAnyGlob(policy.exceptURLs, requestPath) {
+			if !matchesExceptionEntry(policy.exceptURLs, countryCode, geoKnown, requestPath, ip) {
 				return policy.blockedDecision(ReasonURL, decision.GeoUnavailable)
 			}
 		}
 
 		if len(policy.blockIPs) > 0 || len(policy.blockNets) > 0 {
-			if policy.matchesIP(ip) && !policy.exemptByIP(ip) {
+			if policy.matchesIP(ip) && !matchesExceptionEntry(policy.exceptIPs, countryCode, geoKnown, requestPath, ip) {
 				return policy.blockedDecision(ReasonIP, decision.GeoUnavailable)
 			}
 		}
@@ -372,14 +456,35 @@ func (p *compiledPolicy) matchesIP(ip net.IP) bool {
 	return false
 }
 
-func (p *compiledPolicy) exemptByIP(ip net.IP) bool {
+func matchesExceptionEntry(entries []compiledExceptionEntry, country string, geoKnown bool, requestPath string, ip net.IP) bool {
+	for index := range entries {
+		if entries[index].matches(country, geoKnown, requestPath, ip) {
+			return true
+		}
+	}
+	return false
+}
+
+func (e *compiledExceptionEntry) matches(country string, geoKnown bool, requestPath string, ip net.IP) bool {
+	if len(e.countries) > 0 && geoKnown && country != "" {
+		if _, ok := e.countries[country]; ok {
+			return true
+		}
+	}
+	if len(e.urls) > 0 && matchesAnyGlob(e.urls, requestPath) {
+		return true
+	}
+	return e.matchesIP(ip)
+}
+
+func (e *compiledExceptionEntry) matchesIP(ip net.IP) bool {
 	if ip == nil {
 		return false
 	}
-	if _, ok := p.exceptIPs[ip.String()]; ok {
+	if _, ok := e.ips[ip.String()]; ok {
 		return true
 	}
-	for _, network := range p.exceptNets {
+	for _, network := range e.nets {
 		if network.Contains(ip) {
 			return true
 		}

@@ -59,7 +59,7 @@ All routing rules, firewall policies, rate limits, and SSL certificates are mana
 - **Rate Limiting & Anti-Scraping:** Throttles abusive requests to safeguard authentication endpoints, checkout flows, and APIs against automated credential stuffing and scraping.
 - **IP Access Control:** Block malicious actors or whitelist partner networks using individual IP addresses or network ranges with immediate policy enforcement.
 - **Geo-Blocking:** Allow or deny traffic based on geographic origin to protect applications against unwanted regional traffic or meet regional compliance needs.
-- **ACL Policies:** Block traffic per host by country, URL path, or client IP (IPv4/IPv6 and CIDR), with independent exceptions per criterion and ordered multi-policy evaluation. See [docs/acl-policies.md](docs/acl-policies.md).
+- **ACL Policies:** Block traffic per host by country, URL path, or client IP (IPv4/IPv6 and CIDR), with per-criterion composite exceptions (country, URL, or IP conditions) and ordered multi-policy evaluation. See [docs/acl-policies.md](docs/acl-policies.md).
 - **Connection Protection:** Enforce connection thresholds and timeouts to defend backend infrastructure against volumetric surges and denial-of-service attempts.
 
 ### HTTP Hardening & Server Protection

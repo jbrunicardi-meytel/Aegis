@@ -29,6 +29,8 @@ import type {
   TrafficGeoConfig,
   TrafficGeoStatus,
   AclCriteria,
+  AclException,
+  AclExceptionSet,
   AclPolicy,
   AclPoliciesConfig,
   IPBlacklistConfig,
@@ -334,6 +336,42 @@ export function normalizeAclCriteria(input: any): AclCriteria {
   return result;
 }
 
+const ACL_EXCEPTION_TARGETS = ['countries', 'urls', 'ips'] as const;
+
+export function normalizeAclExceptionSet(input: any): AclExceptionSet {
+  const raw = input && typeof input === 'object' && !Array.isArray(input) ? input : {};
+  const result: AclExceptionSet = {};
+
+  for (const target of ACL_EXCEPTION_TARGETS) {
+    const rawEntries = (raw as Record<string, any>)[target];
+    const source: any[] = Array.isArray(rawEntries)
+      ? rawEntries
+      : rawEntries && typeof rawEntries === 'object'
+        ? [rawEntries]
+        : [];
+
+    const entries: AclException[] = [];
+    const seen = new Set<string>();
+
+    for (const item of source) {
+      // Legacy flat shape: exceptions.countries = ["ES"] behaves as [{ countries: ["ES"] }].
+      const candidate: AclException =
+        typeof item === 'string' || typeof item === 'number'
+          ? normalizeAclCriteria({ [target]: [item] })
+          : normalizeAclCriteria(item);
+      if (Object.keys(candidate).length === 0) continue;
+      const key = JSON.stringify(candidate);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      entries.push(candidate);
+    }
+
+    if (entries.length > 0) result[target] = entries;
+  }
+
+  return result;
+}
+
 export function normalizeAclPoliciesConfig(input: any): AclPoliciesConfig {
   const raw = input && typeof input === 'object' ? input : {};
   const policies = (Array.isArray(raw.policies) ? raw.policies : [])
@@ -352,7 +390,7 @@ export function normalizeAclPoliciesConfig(input: any): AclPoliciesConfig {
       if (name) normalized.name = name;
       if (description) normalized.description = description;
       if (policy?.exceptions && typeof policy.exceptions === 'object') {
-        const exceptions = normalizeAclCriteria(policy.exceptions);
+        const exceptions = normalizeAclExceptionSet(policy.exceptions);
         if (Object.keys(exceptions).length > 0) normalized.exceptions = exceptions;
       }
       return normalized;

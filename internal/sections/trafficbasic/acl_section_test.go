@@ -263,6 +263,117 @@ func TestACLConfigEndpointAcceptsACLPolicies(t *testing.T) {
 	}
 }
 
+func TestACLInitAcceptsLegacyStringExceptions(t *testing.T) {
+	settings := aclSettings(map[string]interface{}{
+		"id":      "policy-1",
+		"enabled": true,
+		"hosts":   []string{"*"},
+		"block": map[string]interface{}{
+			"urls": []string{"/admin*"},
+		},
+		"exceptions": map[string]interface{}{
+			"urls": []string{"/admin/health*"},
+		},
+	})
+	section := newACLSection(t, settings)
+
+	tests := []struct {
+		name   string
+		target string
+		want   int
+	}{
+		{name: "legacy exception applies", target: "http://example.test/admin/health", want: http.StatusOK},
+		{name: "blocked path still blocked", target: "http://example.test/admin/users", want: http.StatusForbidden},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			request := httptest.NewRequest(http.MethodGet, test.target, nil)
+			request.RemoteAddr = "203.0.113.10:12345"
+			recorder := httptest.NewRecorder()
+			section.Middleware(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {})).ServeHTTP(recorder, request)
+			if recorder.Code != test.want {
+				t.Fatalf("status = %d, want %d", recorder.Code, test.want)
+			}
+		})
+	}
+}
+
+func TestACLInitAcceptsMixedLegacyExceptionEntries(t *testing.T) {
+	policy := aclURLPolicy("policy-1", "/admin*")
+	policy["exceptions"] = map[string]interface{}{
+		"urls": []interface{}{
+			"/admin/health*",
+			map[string]interface{}{"ips": []string{"203.0.113.10"}},
+		},
+	}
+	section := newACLSection(t, aclSettings(policy))
+
+	tests := []struct {
+		name   string
+		target string
+		remote string
+		want   int
+	}{
+		{name: "legacy string entry", target: "http://example.test/admin/health", remote: "203.0.113.20:12345", want: http.StatusOK},
+		{name: "new map entry", target: "http://example.test/admin/users", remote: "203.0.113.10:12345", want: http.StatusOK},
+		{name: "no exception", target: "http://example.test/admin/users", remote: "203.0.113.20:12345", want: http.StatusForbidden},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			request := httptest.NewRequest(http.MethodGet, test.target, nil)
+			request.RemoteAddr = test.remote
+			recorder := httptest.NewRecorder()
+			section.Middleware(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {})).ServeHTTP(recorder, request)
+			if recorder.Code != test.want {
+				t.Fatalf("status = %d, want %d", recorder.Code, test.want)
+			}
+		})
+	}
+}
+
+func TestACLComposedExceptionThroughInit(t *testing.T) {
+	settings := aclSettings(map[string]interface{}{
+		"id":      "policy-1",
+		"enabled": true,
+		"hosts":   []string{"*"},
+		"block": map[string]interface{}{
+			"urls": []string{"/admin*"},
+		},
+		"exceptions": map[string]interface{}{
+			"urls": []map[string]interface{}{
+				{"urls": []string{"/admin/health*"}},
+				{"ips": []string{"203.0.113.10"}},
+			},
+		},
+	})
+	section := newACLSection(t, settings)
+
+	exempt := httptest.NewRequest(http.MethodGet, "http://example.test/admin/health", nil)
+	exempt.RemoteAddr = "203.0.113.20:12345"
+	exemptRecorder := httptest.NewRecorder()
+	section.Middleware(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {})).ServeHTTP(exemptRecorder, exempt)
+	if exemptRecorder.Code != http.StatusOK {
+		t.Fatalf("exempted status = %d, want %d", exemptRecorder.Code, http.StatusOK)
+	}
+
+	exemptByIP := httptest.NewRequest(http.MethodGet, "http://example.test/admin/users", nil)
+	exemptByIP.RemoteAddr = "203.0.113.10:12345"
+	ipRecorder := httptest.NewRecorder()
+	section.Middleware(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {})).ServeHTTP(ipRecorder, exemptByIP)
+	if ipRecorder.Code != http.StatusOK {
+		t.Fatalf("exempted-by-IP status = %d, want %d", ipRecorder.Code, http.StatusOK)
+	}
+
+	blocked := httptest.NewRequest(http.MethodGet, "http://example.test/admin/users", nil)
+	blocked.RemoteAddr = "203.0.113.20:12345"
+	blockedRecorder := httptest.NewRecorder()
+	section.Middleware(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {})).ServeHTTP(blockedRecorder, blocked)
+	if blockedRecorder.Code != http.StatusForbidden {
+		t.Fatalf("blocked status = %d, want %d", blockedRecorder.Code, http.StatusForbidden)
+	}
+}
+
 func TestACLConfigEndpointRejectsLegacyKey(t *testing.T) {
 	section := New(nil, nil)
 	recorder := httptest.NewRecorder()

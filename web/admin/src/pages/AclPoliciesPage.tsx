@@ -39,7 +39,7 @@ import {
 } from '../components/common';
 import { COUNTRIES_MAP } from '../data/geoData';
 import { apiService } from '../services/api';
-import type { AclCriteria, AclPoliciesConfig, AclPolicy } from '../types';
+import type { AclCriteria, AclException, AclExceptionSet, AclPoliciesConfig, AclPolicy } from '../types';
 import {
   createRuleId,
   isValidHostPattern,
@@ -53,6 +53,10 @@ interface CriteriaDraft {
   ips: string[];
 }
 
+type ExceptionTarget = 'countries' | 'urls' | 'ips';
+
+type ExceptionDraft = CriteriaDraft;
+
 interface PolicyDraft {
   id: string;
   name: string;
@@ -60,7 +64,11 @@ interface PolicyDraft {
   enabled: boolean;
   hosts: string[];
   block: CriteriaDraft;
-  exceptions: CriteriaDraft;
+  exceptions: {
+    countries: ExceptionDraft[];
+    urls: ExceptionDraft[];
+    ips: ExceptionDraft[];
+  };
 }
 
 interface NotificationState {
@@ -71,6 +79,14 @@ interface NotificationState {
 
 const emptyCriteria = (): CriteriaDraft => ({ countries: [], urls: [], ips: [] });
 
+const emptyExceptionDraft = (): ExceptionDraft => emptyCriteria();
+
+const emptyExceptionSetDraft = (): PolicyDraft['exceptions'] => ({
+  countries: [],
+  urls: [],
+  ips: [],
+});
+
 const emptyPolicyDraft = (): PolicyDraft => ({
   id: createRuleId(),
   name: '',
@@ -78,7 +94,13 @@ const emptyPolicyDraft = (): PolicyDraft => ({
   enabled: true,
   hosts: [],
   block: emptyCriteria(),
-  exceptions: emptyCriteria(),
+  exceptions: emptyExceptionSetDraft(),
+});
+
+const exceptionToDraft = (exception: AclException): ExceptionDraft => ({
+  countries: [...(exception.countries || [])],
+  urls: [...(exception.urls || [])],
+  ips: [...(exception.ips || [])],
 });
 
 const draftFromPolicy = (policy: AclPolicy): PolicyDraft => ({
@@ -93,9 +115,9 @@ const draftFromPolicy = (policy: AclPolicy): PolicyDraft => ({
     ips: [...(policy.block?.ips || [])],
   },
   exceptions: {
-    countries: [...(policy.exceptions?.countries || [])],
-    urls: [...(policy.exceptions?.urls || [])],
-    ips: [...(policy.exceptions?.ips || [])],
+    countries: (policy.exceptions?.countries || []).map(exceptionToDraft),
+    urls: (policy.exceptions?.urls || []).map(exceptionToDraft),
+    ips: (policy.exceptions?.ips || []).map(exceptionToDraft),
   },
 });
 
@@ -120,11 +142,35 @@ const compactCriteria = (criteria: CriteriaDraft): AclCriteria => {
   return result;
 };
 
+const compactException = (entry: ExceptionDraft): AclException | null => {
+  const criteria = compactCriteria(entry);
+  return Object.keys(criteria).length > 0 ? criteria : null;
+};
+
+const compactExceptionList = (entries: ExceptionDraft[]): AclException[] => {
+  const seen = new Set<string>();
+  const result: AclException[] = [];
+  for (const entry of entries) {
+    const compacted = compactException(entry);
+    if (!compacted) continue;
+    const key = JSON.stringify(compacted);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    result.push(compacted);
+  }
+  return result;
+};
+
 const policyFromDraft = (draft: PolicyDraft): AclPolicy => {
   const name = draft.name.trim();
   const description = draft.description.trim();
-  const exceptions = compactCriteria(draft.exceptions);
   const hosts = Array.from(new Set(draft.hosts.map((host) => host.trim()).filter(Boolean)));
+
+  const exceptions: AclExceptionSet = {};
+  for (const target of ['countries', 'urls', 'ips'] as const) {
+    const entries = compactExceptionList(draft.exceptions[target]);
+    if (entries.length > 0) exceptions[target] = entries;
+  }
 
   return {
     id: draft.id || createRuleId(),
@@ -135,6 +181,14 @@ const policyFromDraft = (draft: PolicyDraft): AclPolicy => {
     ...(description ? { description } : {}),
     ...(Object.keys(exceptions).length > 0 ? { exceptions } : {}),
   };
+};
+
+const filterCountryEntries = (query: string): Array<[string, string]> => {
+  const normalized = query.trim().toLowerCase();
+  return Object.entries(COUNTRIES_MAP).filter(([code, name]) => {
+    if (!normalized) return true;
+    return code.toLowerCase().includes(normalized) || name.toLowerCase().includes(normalized);
+  });
 };
 
 const fieldLabelStyle: React.CSSProperties = {
@@ -170,11 +224,33 @@ const inputGrowStyle: React.CSSProperties = {
   minWidth: 0,
 };
 
-const exceptionBoxStyle: React.CSSProperties = {
+const exceptionSectionStyle: React.CSSProperties = {
   marginTop: '16px',
-  padding: '12px',
+  paddingTop: '12px',
+  borderTop: '1px solid var(--cds-border-subtle)',
+};
+
+const exceptionCardStyle: React.CSSProperties = {
+  display: 'flex',
+  alignItems: 'flex-start',
+  gap: '8px',
+  padding: '10px',
   background: 'var(--cds-layer-02)',
   border: '1px solid var(--cds-border-subtle)',
+};
+
+const exceptionGroupStyle: React.CSSProperties = {
+  display: 'flex',
+  alignItems: 'center',
+  gap: '8px',
+  flexWrap: 'wrap',
+};
+
+const exceptionGroupLabelStyle: React.CSSProperties = {
+  fontSize: '11px',
+  fontWeight: 600,
+  color: 'var(--cds-text-secondary)',
+  minWidth: '64px',
 };
 
 const hostListStyle: React.CSSProperties = {
@@ -255,14 +331,20 @@ export const AclPoliciesPage: React.FC = () => {
   const [blockIpInput, setBlockIpInput] = useState<string>('');
   const [blockIpError, setBlockIpError] = useState<string>('');
 
-  const [countryDialog, setCountryDialog] = useState<'block' | 'exception' | null>(null);
+  const [isCountryDialogOpen, setIsCountryDialogOpen] = useState<boolean>(false);
   const [countrySearch, setCountrySearch] = useState<string>('');
   const [countrySelection, setCountrySelection] = useState<string[]>([]);
 
-  const [entryDialog, setEntryDialog] = useState<'urls' | 'ips' | null>(null);
-  const [entryDialogEntries, setEntryDialogEntries] = useState<string[]>([]);
-  const [entryDialogInput, setEntryDialogInput] = useState<string>('');
-  const [entryDialogError, setEntryDialogError] = useState<string>('');
+  const [exceptionDialog, setExceptionDialog] = useState<{
+    target: ExceptionTarget;
+    index: number | null;
+  } | null>(null);
+  const [exceptionForm, setExceptionForm] = useState<ExceptionDraft>(() => emptyExceptionDraft());
+  const [exceptionCountrySearch, setExceptionCountrySearch] = useState<string>('');
+  const [exceptionUrlInput, setExceptionUrlInput] = useState<string>('');
+  const [exceptionUrlError, setExceptionUrlError] = useState<string>('');
+  const [exceptionIpInput, setExceptionIpInput] = useState<string>('');
+  const [exceptionIpError, setExceptionIpError] = useState<string>('');
 
   const loadData = useCallback(async () => {
     setLoading(true);
@@ -320,13 +402,12 @@ export const AclPoliciesPage: React.FC = () => {
     return availableHosts.filter((host) => host.toLowerCase().includes(query));
   }, [availableHosts, hostSearch]);
 
-  const filteredCountries = useMemo(() => {
-    const query = countrySearch.trim().toLowerCase();
-    return Object.entries(COUNTRIES_MAP).filter(([code, name]) => {
-      if (!query) return true;
-      return code.toLowerCase().includes(query) || name.toLowerCase().includes(query);
-    });
-  }, [countrySearch]);
+  const filteredCountries = useMemo(() => filterCountryEntries(countrySearch), [countrySearch]);
+
+  const filteredExceptionCountries = useMemo(
+    () => filterCountryEntries(exceptionCountrySearch),
+    [exceptionCountrySearch]
+  );
 
   const selectedRouteHostCount = useMemo(
     () => draft.hosts.filter((host) => availableHosts.includes(host)).length,
@@ -337,6 +418,16 @@ export const AclPoliciesPage: React.FC = () => {
     draft.block.countries.length + draft.block.urls.length + draft.block.ips.length > 0;
   const canSavePolicy = draft.hosts.length > 0;
 
+  const resetExceptionDialog = () => {
+    setExceptionDialog(null);
+    setExceptionForm(emptyExceptionDraft());
+    setExceptionCountrySearch('');
+    setExceptionUrlInput('');
+    setExceptionUrlError('');
+    setExceptionIpInput('');
+    setExceptionIpError('');
+  };
+
   const resetModalInputs = () => {
     setHostSearch('');
     setManualHostInput('');
@@ -345,13 +436,10 @@ export const AclPoliciesPage: React.FC = () => {
     setBlockUrlError('');
     setBlockIpInput('');
     setBlockIpError('');
-    setCountryDialog(null);
+    setIsCountryDialogOpen(false);
     setCountrySearch('');
     setCountrySelection([]);
-    setEntryDialog(null);
-    setEntryDialogEntries([]);
-    setEntryDialogInput('');
-    setEntryDialogError('');
+    resetExceptionDialog();
   };
 
   const openAddPolicy = () => {
@@ -376,8 +464,8 @@ export const AclPoliciesPage: React.FC = () => {
   const closePolicyModal = () => {
     setIsPolicyModalOpen(false);
     setEditingIndex(null);
-    setCountryDialog(null);
-    setEntryDialog(null);
+    setIsCountryDialogOpen(false);
+    resetExceptionDialog();
   };
 
   const handleSavePolicy = () => {
@@ -475,35 +563,14 @@ export const AclPoliciesPage: React.FC = () => {
     }));
   };
 
-  const removeExceptionCountry = (code: string) => {
-    setDraft((prev) => ({
-      ...prev,
-      exceptions: {
-        ...prev.exceptions,
-        countries: prev.exceptions.countries.filter((country) => country !== code),
-      },
-    }));
-  };
-
-  const removeExceptionEntry = (kind: 'urls' | 'ips', value: string) => {
-    setDraft((prev) => ({
-      ...prev,
-      exceptions: {
-        ...prev.exceptions,
-        [kind]: prev.exceptions[kind].filter((entry) => entry !== value),
-      },
-    }));
-  };
-
-  const openCountryDialog = (mode: 'block' | 'exception') => {
-    const current = mode === 'block' ? draft.block.countries : draft.exceptions.countries;
-    setCountrySelection([...current]);
+  const openCountryDialog = () => {
+    setCountrySelection([...draft.block.countries]);
     setCountrySearch('');
-    setCountryDialog(mode);
+    setIsCountryDialogOpen(true);
   };
 
   const closeCountryDialog = () => {
-    setCountryDialog(null);
+    setIsCountryDialogOpen(false);
     setCountrySearch('');
     setCountrySelection([]);
   };
@@ -515,61 +582,98 @@ export const AclPoliciesPage: React.FC = () => {
   };
 
   const commitCountryDialog = () => {
-    if (!countryDialog) return;
-    setDraft((prev) =>
-      countryDialog === 'block'
-        ? { ...prev, block: { ...prev.block, countries: [...countrySelection].sort() } }
-        : {
-            ...prev,
-            exceptions: { ...prev.exceptions, countries: [...countrySelection].sort() },
-          }
-    );
+    setDraft((prev) => ({
+      ...prev,
+      block: { ...prev.block, countries: [...countrySelection].sort() },
+    }));
     closeCountryDialog();
   };
 
-  const openEntryDialog = (kind: 'urls' | 'ips') => {
-    setEntryDialogEntries([...draft.exceptions[kind]]);
-    setEntryDialogInput('');
-    setEntryDialogError('');
-    setEntryDialog(kind);
+  const openExceptionDialog = (target: ExceptionTarget, index: number | null = null) => {
+    const existing = index !== null ? draft.exceptions[target][index] : undefined;
+    setExceptionForm(existing ? exceptionToDraft(existing) : emptyExceptionDraft());
+    setExceptionCountrySearch('');
+    setExceptionUrlInput('');
+    setExceptionUrlError('');
+    setExceptionIpInput('');
+    setExceptionIpError('');
+    setExceptionDialog({ target, index });
   };
 
-  const closeEntryDialog = () => {
-    setEntryDialog(null);
-    setEntryDialogEntries([]);
-    setEntryDialogInput('');
-    setEntryDialogError('');
+  const toggleExceptionCountry = (code: string) => {
+    setExceptionForm((prev) => ({
+      ...prev,
+      countries: prev.countries.includes(code)
+        ? prev.countries.filter((country) => country !== code)
+        : [...prev.countries, code].sort(),
+    }));
   };
 
-  const addEntryToDialog = () => {
-    if (!entryDialog) return;
-    const value = entryDialogInput.trim();
+  const addExceptionUrl = () => {
+    const value = exceptionUrlInput.trim();
     if (!value) return;
-    const valid = entryDialog === 'urls' ? isValidUrlPattern(value) : isValidIpOrCidr(value);
-    if (!valid) {
-      setEntryDialogError(
-        entryDialog === 'urls'
-          ? 'Enter a valid URL glob starting with "/" (max 512 characters, balanced [ ]).'
-          : 'Enter a valid IPv4/IPv6 address or CIDR range.'
-      );
+    if (!isValidUrlPattern(value)) {
+      setExceptionUrlError('Enter a valid URL glob starting with "/" (max 512 characters, balanced [ ]).');
       return;
     }
-    setEntryDialogEntries((prev) => (prev.includes(value) ? prev : [...prev, value]));
-    setEntryDialogInput('');
-    setEntryDialogError('');
+    setExceptionForm((prev) => ({
+      ...prev,
+      urls: prev.urls.includes(value) ? prev.urls : [...prev.urls, value],
+    }));
+    setExceptionUrlInput('');
+    setExceptionUrlError('');
   };
 
-  const removeEntryFromDialog = (value: string) => {
-    setEntryDialogEntries((prev) => prev.filter((entry) => entry !== value));
+  const removeExceptionUrl = (value: string) => {
+    setExceptionForm((prev) => ({ ...prev, urls: prev.urls.filter((url) => url !== value) }));
   };
 
-  const commitEntryDialog = () => {
-    if (!entryDialog) return;
+  const addExceptionIp = () => {
+    const value = exceptionIpInput.trim();
+    if (!value) return;
+    if (!isValidIpOrCidr(value)) {
+      setExceptionIpError('Enter a valid IPv4/IPv6 address or CIDR range.');
+      return;
+    }
+    setExceptionForm((prev) => ({
+      ...prev,
+      ips: prev.ips.includes(value) ? prev.ips : [...prev.ips, value],
+    }));
+    setExceptionIpInput('');
+    setExceptionIpError('');
+  };
+
+  const removeExceptionIp = (value: string) => {
+    setExceptionForm((prev) => ({ ...prev, ips: prev.ips.filter((ip) => ip !== value) }));
+  };
+
+  const exceptionFormHasConditions =
+    exceptionForm.countries.length + exceptionForm.urls.length + exceptionForm.ips.length > 0;
+
+  const commitExceptionDialog = () => {
+    if (!exceptionDialog || !exceptionFormHasConditions) return;
+    const { target, index } = exceptionDialog;
+    setDraft((prev) => {
+      const list = [...prev.exceptions[target]];
+      const entry = exceptionToDraft(exceptionForm);
+      if (index === null || index < 0 || index >= list.length) {
+        list.push(entry);
+      } else {
+        list[index] = entry;
+      }
+      return { ...prev, exceptions: { ...prev.exceptions, [target]: list } };
+    });
+    resetExceptionDialog();
+  };
+
+  const removeException = (target: ExceptionTarget, index: number) => {
     setDraft((prev) => ({
       ...prev,
-      exceptions: { ...prev.exceptions, [entryDialog]: [...entryDialogEntries] },
+      exceptions: {
+        ...prev.exceptions,
+        [target]: prev.exceptions[target].filter((_, entryIndex) => entryIndex !== index),
+      },
     }));
-    closeEntryDialog();
   };
 
   const toggleHost = (host: string, checked: boolean) => {
@@ -839,13 +943,127 @@ export const AclPoliciesPage: React.FC = () => {
     return <div>{policies.map((policy, index) => renderPolicyRow(policy, index))}</div>;
   };
 
+  const exceptionTargetLabel = (target: ExceptionTarget): string =>
+    target === 'countries' ? 'country' : target === 'urls' ? 'URL' : 'IP';
+
+  const renderExceptionCard = (target: ExceptionTarget, entry: ExceptionDraft, index: number) => {
+    const hasConditions = entry.countries.length + entry.urls.length + entry.ips.length > 0;
+    return (
+      <div key={`${target}-exception-${index}`} style={exceptionCardStyle}>
+        <div
+          style={{
+            display: 'flex',
+            flexDirection: 'column',
+            gap: '6px',
+            minWidth: 0,
+            flex: '1 1 260px',
+          }}
+        >
+          {!hasConditions && <Tag type="outline" size="sm">No conditions</Tag>}
+          {entry.countries.length > 0 && (
+            <div style={exceptionGroupStyle}>
+              <span style={exceptionGroupLabelStyle}>Countries</span>
+              <div style={{ ...chipRowStyle, marginTop: 0 }}>
+                {entry.countries.map((code) => (
+                  <CountryBadge key={code} code={code} />
+                ))}
+              </div>
+            </div>
+          )}
+          {entry.urls.length > 0 && (
+            <div style={exceptionGroupStyle}>
+              <span style={exceptionGroupLabelStyle}>URLs</span>
+              <div style={{ ...chipRowStyle, marginTop: 0 }}>
+                {entry.urls.map((url) => (
+                  <Tag key={url} type="magenta" size="sm">
+                    {url}
+                  </Tag>
+                ))}
+              </div>
+            </div>
+          )}
+          {entry.ips.length > 0 && (
+            <div style={exceptionGroupStyle}>
+              <span style={exceptionGroupLabelStyle}>IPs</span>
+              <div style={{ ...chipRowStyle, marginTop: 0 }}>
+                {entry.ips.map((ip) => (
+                  <Tag key={ip} type="purple" size="sm">
+                    {ip}
+                  </Tag>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '2px' }}>
+          <Button
+            kind="ghost"
+            size="sm"
+            hasIconOnly
+            renderIcon={Edit}
+            iconDescription="Edit exception"
+            onClick={() => openExceptionDialog(target, index)}
+          />
+          <Button
+            kind="danger--ghost"
+            size="sm"
+            hasIconOnly
+            renderIcon={TrashCan}
+            iconDescription="Delete exception"
+            onClick={() => removeException(target, index)}
+          />
+        </div>
+      </div>
+    );
+  };
+
+  const renderExceptionList = (target: ExceptionTarget) => {
+    const entries = draft.exceptions[target];
+    return (
+      <div style={exceptionSectionStyle}>
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'flex-start',
+            justifyContent: 'space-between',
+            gap: '8px',
+            flexWrap: 'wrap',
+          }}
+        >
+          <div style={{ minWidth: 0 }}>
+            <div style={fieldLabelStyle}>Exceptions</div>
+            <div style={helperStyle}>
+              An exception matches when any of its conditions matches. Exceptions only apply to the
+              block criterion they belong to.
+            </div>
+          </div>
+          <Button
+            kind="ghost"
+            size="sm"
+            renderIcon={Add}
+            onClick={() => openExceptionDialog(target)}
+          >
+            Add Exception
+          </Button>
+        </div>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', marginTop: '10px' }}>
+          {entries.length === 0 ? (
+            <Tag type="outline" size="sm">No exceptions</Tag>
+          ) : (
+            entries.map((entry, index) => renderExceptionCard(target, entry, index))
+          )}
+        </div>
+      </div>
+    );
+  };
+
   return (
     <div style={{ padding: '32px 32px 80px', width: '100%', boxSizing: 'border-box' }}>
       <PageHeader
         kicker="Traffic control"
         title="ACL Policies"
         icon={Security}
-        subtitle="Block traffic by country, URL, or IP per host, with independent exceptions for each criterion."
+        subtitle="Block traffic by country, URL, or IP per host, with composite exceptions for each block criterion."
         action={
           <Button
             kind="primary"
@@ -905,7 +1123,7 @@ export const AclPoliciesPage: React.FC = () => {
             lowContrast
             hideCloseButton
             title="Evaluation notes"
-            subtitle="Within a policy, a request is blocked when it matches a country, URL, or IP criterion. Exceptions are independent per criterion: a country exception only clears country blocking, a URL exception only clears URL blocking, and an IP exception only clears IP blocking. URL patterns are case-insensitive globs and are also evaluated after resolving . and .. and collapsing duplicate slashes. Host matching supports exact hosts, *.example.com (subdomains only), and * (all hosts)."
+            subtitle="Within a policy, a request is blocked when it matches a country, URL, or IP criterion. Each criterion has its own exception list: a country exception only clears country blocking, a URL exception only clears URL blocking, and an IP exception only clears IP blocking. An exception entry matches when any of its non-empty conditions matches (countries OR URLs OR IPs). When the client country cannot be resolved, the country field of an exception does not match, while its URL and IP fields still can. URL patterns are case-insensitive globs and are also evaluated after resolving . and .. and collapsing duplicate slashes. Host matching supports exact hosts, *.example.com (subdomains only), and * (all hosts)."
           />
           <InlineNotification
             kind="info"
@@ -1060,40 +1278,13 @@ export const AclPoliciesPage: React.FC = () => {
                         kind="tertiary"
                         size="sm"
                         renderIcon={Add}
-                        onClick={() => openCountryDialog('block')}
+                        onClick={openCountryDialog}
                       >
                         Add block country
                       </Button>
-                      <Button
-                        kind="ghost"
-                        size="sm"
-                        renderIcon={Add}
-                        onClick={() => openCountryDialog('exception')}
-                      >
-                        Add Exception
-                      </Button>
                     </div>
 
-                    <div style={exceptionBoxStyle}>
-                      <div style={fieldLabelStyle}>Country exceptions</div>
-                      <div style={chipRowStyle}>
-                        {draft.exceptions.countries.length === 0 ? (
-                          <Tag type="outline" size="sm">No country exceptions</Tag>
-                        ) : (
-                          draft.exceptions.countries.map((code) => (
-                            <CountryChip
-                              key={code}
-                              code={code}
-                              onRemove={() => removeExceptionCountry(code)}
-                            />
-                          ))
-                        )}
-                      </div>
-                      <div style={helperStyle}>
-                        Country exceptions only exempt requests from country blocking. They do not
-                        exempt URL or IP blocking.
-                      </div>
-                    </div>
+                    {renderExceptionList('countries')}
                   </SectionCard>
 
                   <SectionCard
@@ -1142,39 +1333,9 @@ export const AclPoliciesPage: React.FC = () => {
                       <Button kind="secondary" size="md" onClick={addBlockUrl}>
                         Add
                       </Button>
-                      <Button
-                        kind="ghost"
-                        size="md"
-                        renderIcon={Add}
-                        onClick={() => openEntryDialog('urls')}
-                      >
-                        Add Exception
-                      </Button>
                     </div>
 
-                    <div style={exceptionBoxStyle}>
-                      <div style={fieldLabelStyle}>URL exceptions</div>
-                      <div style={chipRowStyle}>
-                        {draft.exceptions.urls.length === 0 ? (
-                          <Tag type="outline" size="sm">No URL exceptions</Tag>
-                        ) : (
-                          draft.exceptions.urls.map((url) => (
-                            <DismissibleTag
-                              key={url}
-                              type="green"
-                              size="sm"
-                              text={url}
-                              onClose={() => removeExceptionEntry('urls', url)}
-                              dismissTooltipLabel={`Remove ${url}`}
-                            />
-                          ))
-                        )}
-                      </div>
-                      <div style={helperStyle}>
-                        URL exceptions only exempt requests from URL blocking. They do not exempt
-                        country or IP blocking.
-                      </div>
-                    </div>
+                    {renderExceptionList('urls')}
                   </SectionCard>
 
                   <SectionCard
@@ -1223,39 +1384,9 @@ export const AclPoliciesPage: React.FC = () => {
                       <Button kind="secondary" size="md" onClick={addBlockIp}>
                         Add
                       </Button>
-                      <Button
-                        kind="ghost"
-                        size="md"
-                        renderIcon={Add}
-                        onClick={() => openEntryDialog('ips')}
-                      >
-                        Add Exception
-                      </Button>
                     </div>
 
-                    <div style={exceptionBoxStyle}>
-                      <div style={fieldLabelStyle}>IP exceptions</div>
-                      <div style={chipRowStyle}>
-                        {draft.exceptions.ips.length === 0 ? (
-                          <Tag type="outline" size="sm">No IP exceptions</Tag>
-                        ) : (
-                          draft.exceptions.ips.map((ip) => (
-                            <DismissibleTag
-                              key={ip}
-                              type="green"
-                              size="sm"
-                              text={ip}
-                              onClose={() => removeExceptionEntry('ips', ip)}
-                              dismissTooltipLabel={`Remove ${ip}`}
-                            />
-                          ))
-                        )}
-                      </div>
-                      <div style={helperStyle}>
-                        IP exceptions only exempt requests from IP blocking. A matching IP does not
-                        bypass a URL or country block.
-                      </div>
-                    </div>
+                    {renderExceptionList('ips')}
                   </SectionCard>
                 </div>
               </TabPanel>
@@ -1388,10 +1519,8 @@ export const AclPoliciesPage: React.FC = () => {
       </Modal>
 
       <Modal
-        open={countryDialog !== null}
-        modalHeading={
-          countryDialog === 'block' ? 'Add block countries' : 'Add country exceptions'
-        }
+        open={isCountryDialogOpen}
+        modalHeading="Add block countries"
         primaryButtonText="Apply"
         secondaryButtonText="Cancel"
         onRequestSubmit={commitCountryDialog}
@@ -1400,9 +1529,8 @@ export const AclPoliciesPage: React.FC = () => {
       >
         <div style={{ display: 'flex', flexDirection: 'column', gap: '12px', maxHeight: '60vh' }}>
           <p style={{ ...helperStyle, marginTop: 0 }}>
-            {countryDialog === 'block'
-              ? 'Requests from the selected countries will be blocked unless a matching country exception applies.'
-              : 'Selected countries will only be exempt from country blocking in this ACL.'}
+            Requests from the selected countries will be blocked unless a matching country
+            exception applies.
           </p>
 
           <Search
@@ -1435,64 +1563,171 @@ export const AclPoliciesPage: React.FC = () => {
       </Modal>
 
       <Modal
-        open={entryDialog !== null}
+        open={exceptionDialog !== null}
         modalHeading={
-          entryDialog === 'urls' ? 'Add URL exceptions' : 'Add IP exceptions'
+          exceptionDialog
+            ? `${exceptionDialog.index === null ? 'Add' : 'Edit'} ${exceptionTargetLabel(
+                exceptionDialog.target
+              )} exception`
+            : 'Exception'
         }
         primaryButtonText="Apply"
         secondaryButtonText="Cancel"
-        onRequestSubmit={commitEntryDialog}
-        onRequestClose={closeEntryDialog}
-        size="md"
+        primaryButtonDisabled={!exceptionFormHasConditions}
+        onRequestSubmit={commitExceptionDialog}
+        onRequestClose={resetExceptionDialog}
+        size="lg"
       >
-        <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
-          <p style={{ ...helperStyle, marginTop: 0 }}>
-            {entryDialog === 'urls'
-              ? 'URL exceptions only exempt requests from URL blocking. They do not exempt country or IP blocking.'
-              : 'IP exceptions only exempt requests from IP blocking. A matching IP does not bypass a URL or country block.'}
-          </p>
+        <div
+          style={{
+            display: 'flex',
+            flexDirection: 'column',
+            gap: '16px',
+            maxHeight: '62vh',
+            overflowY: 'auto',
+            paddingRight: '4px',
+          }}
+        >
+          <InlineNotification
+            kind="info"
+            lowContrast
+            hideCloseButton
+            title="Exception matching"
+            subtitle="An exception matches when any of its conditions matches. Exceptions only apply to the block criterion they belong to."
+          />
 
-          <div style={inputRowStyle}>
-            <div style={inputGrowStyle}>
-              <TextInput
-                id="acl-exception-entry-input"
-                labelText={entryDialog === 'urls' ? 'URL pattern' : 'IP address or CIDR'}
-                placeholder={entryDialog === 'urls' ? '/wp-admin/health*' : '192.168.1.10'}
-                value={entryDialogInput}
-                onChange={(e) => {
-                  setEntryDialogInput(e.target.value);
-                  if (entryDialogError) setEntryDialogError('');
-                }}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') {
-                    e.preventDefault();
-                    addEntryToDialog();
-                  }
-                }}
-                invalid={Boolean(entryDialogError)}
-                invalidText={entryDialogError}
+          <div>
+            <div style={fieldLabelStyle}>Countries</div>
+            <div style={chipRowStyle}>
+              {exceptionForm.countries.length === 0 ? (
+                <Tag type="outline" size="sm">No countries</Tag>
+              ) : (
+                exceptionForm.countries.map((code) => (
+                  <CountryChip
+                    key={code}
+                    code={code}
+                    onRemove={() => toggleExceptionCountry(code)}
+                  />
+                ))
+              )}
+            </div>
+            <div style={{ marginTop: '8px' }}>
+              <Search
+                id="acl-exception-country-search"
+                labelText="Search countries"
+                placeholder="Search countries..."
+                size="sm"
+                value={exceptionCountrySearch}
+                onChange={(e) => setExceptionCountrySearch(e.target.value)}
               />
             </div>
-            <Button kind="secondary" size="md" onClick={addEntryToDialog}>
-              Add
-            </Button>
+            <div style={{ ...countryGridStyle, marginTop: '8px', maxHeight: '180px' }}>
+              {filteredExceptionCountries.length === 0 ? (
+                <div style={{ fontSize: '12px', color: 'var(--cds-text-secondary)' }}>
+                  No countries match the current search.
+                </div>
+              ) : (
+                filteredExceptionCountries.map(([code, name]) => (
+                  <Checkbox
+                    key={code}
+                    id={`acl-exception-country-${code}`}
+                    labelText={`${name} (${code})`}
+                    checked={exceptionForm.countries.includes(code)}
+                    onChange={() => toggleExceptionCountry(code)}
+                  />
+                ))
+              )}
+            </div>
           </div>
 
-          <div style={chipRowStyle}>
-            {entryDialogEntries.length === 0 ? (
-              <Tag type="outline" size="sm">No exceptions added yet</Tag>
-            ) : (
-              entryDialogEntries.map((value) => (
-                <DismissibleTag
-                  key={value}
-                  type="green"
-                  size="sm"
-                  text={value}
-                  onClose={() => removeEntryFromDialog(value)}
-                  dismissTooltipLabel={`Remove ${value}`}
+          <div>
+            <div style={fieldLabelStyle}>URLs</div>
+            <div style={chipRowStyle}>
+              {exceptionForm.urls.length === 0 ? (
+                <Tag type="outline" size="sm">No URLs</Tag>
+              ) : (
+                exceptionForm.urls.map((url) => (
+                  <DismissibleTag
+                    key={url}
+                    type="magenta"
+                    size="sm"
+                    text={url}
+                    onClose={() => removeExceptionUrl(url)}
+                    dismissTooltipLabel={`Remove ${url}`}
+                  />
+                ))
+              )}
+            </div>
+            <div style={{ ...inputRowStyle, marginTop: '8px' }}>
+              <div style={inputGrowStyle}>
+                <TextInput
+                  id="acl-exception-url-input"
+                  labelText="URL pattern"
+                  placeholder="/wp-admin/health*"
+                  value={exceptionUrlInput}
+                  onChange={(e) => {
+                    setExceptionUrlInput(e.target.value);
+                    if (exceptionUrlError) setExceptionUrlError('');
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      addExceptionUrl();
+                    }
+                  }}
+                  invalid={Boolean(exceptionUrlError)}
+                  invalidText={exceptionUrlError}
                 />
-              ))
-            )}
+              </div>
+              <Button kind="secondary" size="md" onClick={addExceptionUrl}>
+                Add
+              </Button>
+            </div>
+          </div>
+
+          <div>
+            <div style={fieldLabelStyle}>IPs</div>
+            <div style={chipRowStyle}>
+              {exceptionForm.ips.length === 0 ? (
+                <Tag type="outline" size="sm">No IPs</Tag>
+              ) : (
+                exceptionForm.ips.map((ip) => (
+                  <DismissibleTag
+                    key={ip}
+                    type="purple"
+                    size="sm"
+                    text={ip}
+                    onClose={() => removeExceptionIp(ip)}
+                    dismissTooltipLabel={`Remove ${ip}`}
+                  />
+                ))
+              )}
+            </div>
+            <div style={{ ...inputRowStyle, marginTop: '8px' }}>
+              <div style={inputGrowStyle}>
+                <TextInput
+                  id="acl-exception-ip-input"
+                  labelText="IP address or CIDR"
+                  placeholder="203.0.113.10 or 10.0.0.0/8"
+                  value={exceptionIpInput}
+                  onChange={(e) => {
+                    setExceptionIpInput(e.target.value);
+                    if (exceptionIpError) setExceptionIpError('');
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      addExceptionIp();
+                    }
+                  }}
+                  invalid={Boolean(exceptionIpError)}
+                  invalidText={exceptionIpError}
+                />
+              </div>
+              <Button kind="secondary" size="md" onClick={addExceptionIp}>
+                Add
+              </Button>
+            </div>
           </div>
         </div>
       </Modal>

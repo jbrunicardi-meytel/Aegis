@@ -1194,6 +1194,18 @@ export interface AclCriteria {
   ips?: string[];
 }
 
+export interface AclException {
+  countries?: string[];
+  urls?: string[];
+  ips?: string[];
+}
+
+export interface AclExceptionSet {
+  countries?: AclException[];
+  urls?: AclException[];
+  ips?: AclException[];
+}
+
 export interface AclPolicy {
   id: string;
   name?: string;
@@ -1201,7 +1213,7 @@ export interface AclPolicy {
   enabled: boolean;
   hosts: string[];
   block: AclCriteria;
-  exceptions?: AclCriteria;
+  exceptions?: AclExceptionSet;
 }
 
 export interface AclPoliciesConfig {

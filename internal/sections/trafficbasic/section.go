@@ -250,6 +250,7 @@ func (s *Section) decodeConfig(inputSettings map[string]interface{}) (Config, er
 	if cs, ok := settings["connections"]; ok && settings["conn_stats"] == nil {
 		settings["conn_stats"] = cs
 	}
+	normalizeACLPolicyExceptions(settings)
 	decoder, err := mapstructure.NewDecoder(&mapstructure.DecoderConfig{
 		Result:  &config,
 		TagName: "mapstructure",
@@ -268,6 +269,51 @@ func (s *Section) decodeConfig(inputSettings map[string]interface{}) (Config, er
 		return Config{}, err
 	}
 	return config, nil
+}
+
+// normalizeACLPolicyExceptions upgrades the legacy ACL exception shape, where
+// each criterion was a flat list of strings, to the current list of exception
+// entries. It mutates only the decoding copy of the settings, never the map
+// that is persisted.
+func normalizeACLPolicyExceptions(settings map[string]interface{}) {
+	aclConfig, ok := settings["acl_policies"].(map[string]interface{})
+	if !ok {
+		return
+	}
+	policies, ok := aclConfig["policies"].([]interface{})
+	if !ok {
+		return
+	}
+	for _, rawPolicy := range policies {
+		policy, ok := rawPolicy.(map[string]interface{})
+		if !ok {
+			continue
+		}
+		exceptions, ok := policy["exceptions"].(map[string]interface{})
+		if !ok {
+			continue
+		}
+		for _, criterion := range []string{"countries", "urls", "ips"} {
+			rawEntries, ok := exceptions[criterion].([]interface{})
+			if !ok || len(rawEntries) == 0 {
+				continue
+			}
+			entries := make([]interface{}, 0, len(rawEntries))
+			converted := false
+			for _, rawEntry := range rawEntries {
+				value, ok := rawEntry.(string)
+				if !ok {
+					entries = append(entries, rawEntry)
+					continue
+				}
+				entries = append(entries, map[string]interface{}{criterion: []interface{}{value}})
+				converted = true
+			}
+			if converted {
+				exceptions[criterion] = entries
+			}
+		}
+	}
 }
 
 func trafficBasicStringToTimeHook() mapstructure.DecodeHookFuncType {

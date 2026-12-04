@@ -8,7 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
-- **ACL Policies in Traffic Control:** per-host access control lists that block requests matching a country, URL path, or client IP (IPv4/IPv6 and CIDR), with independent exceptions per criterion, multi-host scoping (`*`, exact host, `*.domain` subdomains), case-insensitive URL glob matching, and ordered multi-policy evaluation where the first blocking policy wins. Country evaluation fails open when the client geography is unknown; URL and IP criteria always apply. Blocked requests return HTTP 403 with the `X-Aegis-Traffic: acl-blocked` header and emit Traffic Control events visible in Security Events and Threat Logs. See [docs/acl-policies.md](docs/acl-policies.md).
+- **ACL Policies in Traffic Control:** per-host access control lists that block requests matching a country, URL path, or client IP (IPv4/IPv6 and CIDR), with per-criterion composite exceptions (country, URL, and IP conditions combined with OR), multi-host scoping (`*`, exact host, `*.domain` subdomains), case-insensitive URL glob matching, and ordered multi-policy evaluation where the first blocking policy wins. Country evaluation fails open when the client geography is unknown; URL and IP criteria always apply. Blocked requests return HTTP 403 with the `X-Aegis-Traffic: acl-blocked` header and emit Traffic Control events visible in Security Events and Threat Logs. See [docs/acl-policies.md](docs/acl-policies.md).
 - Documentation: new [ACL Policies operator guide](docs/acl-policies.md) covering configuration, evaluation semantics, observability, limits, and examples, plus this changelog.
 
 ### Fixed
