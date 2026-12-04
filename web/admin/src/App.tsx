@@ -36,6 +36,7 @@ const TrafficControlOverviewPage = lazy(() => import('./pages/TrafficControlOver
 const IpBlacklistPage = lazy(() => import('./pages/IpBlacklistPage').then((m) => ({ default: m.IpBlacklistPage })));
 const IpWhitelistPage = lazy(() => import('./pages/IpWhitelistPage').then((m) => ({ default: m.IpWhitelistPage })));
 const GeoBlockingPage = lazy(() => import('./pages/GeoBlockingPage').then((m) => ({ default: m.GeoBlockingPage })));
+const AclPoliciesPage = lazy(() => import('./pages/AclPoliciesPage').then((m) => ({ default: m.AclPoliciesPage })));
 const IpReputationPage = lazy(() => import('./pages/IpReputationPage').then((m) => ({ default: m.IpReputationPage })));
 const TrustedExceptionsPage = lazy(() => import('./pages/TrustedExceptionsPage').then((m) => ({ default: m.TrustedExceptionsPage })));
 const ApplicationFloodPage = lazy(() => import('./pages/ApplicationFloodPage').then((m) => ({ default: m.ApplicationFloodPage })));
@@ -69,6 +70,7 @@ export const ROUTE_LOADERS: Partial<Record<NavItemKey, () => Promise<any>>> = {
   'traffic-blacklist': () => import('./pages/IpBlacklistPage'),
   'traffic-whitelist': () => import('./pages/IpWhitelistPage'),
   'traffic-geo': () => import('./pages/GeoBlockingPage'),
+  'traffic-acl': () => import('./pages/AclPoliciesPage'),
   'traffic-reputation': () => import('./pages/IpReputationPage'),
   'traffic-priority': () => import('./pages/TrustedExceptionsPage'),
   'traffic-ddos': () => import('./pages/ApplicationFloodPage'),
@@ -197,7 +199,7 @@ const AppContent: React.FC = () => {
       'origins', 'routing', 'proxy-settings', 'ssl',
       'waf-overview', 'waf-rulesets', 'waf-custom', 'waf-exclusions', 'waf-leak', 'waf-leak-protection',
       'traffic-control', 'traffic-overview', 'traffic-ratelimit',
-      'traffic-blacklist', 'traffic-whitelist', 'traffic-geo', 'traffic-reputation', 'traffic-ddos', 'traffic-priority',
+      'traffic-blacklist', 'traffic-whitelist', 'traffic-geo', 'traffic-acl', 'traffic-reputation', 'traffic-ddos', 'traffic-priority',
       'app-security', 'app-security-overview', 'app-security-request', 'app-security-payload', 'app-security-upload', 'app-security-response',
       'bot-overview', 'bot-managed', 'bot-rules', 'bot-classification', 'bot-ai', 'bot-exceptions',
       'api-security', 'api-inventory', 'api-contracts', 'api-authorization', 'api-graphql',
@@ -520,6 +522,9 @@ const AppContent: React.FC = () => {
         break;
       case 'traffic-geo':
         content = <GeoBlockingPage />;
+        break;
+      case 'traffic-acl':
+        content = <AclPoliciesPage />;
         break;
       case 'traffic-reputation':
         content = <IpReputationPage />;

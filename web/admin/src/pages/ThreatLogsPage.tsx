@@ -19,6 +19,7 @@ InlineNotification,
   DataTableSkeleton,
   PaginationSkeleton,
   Pagination,
+  Tag,
 } from '@carbon/react';
 import {
   Renew,
@@ -466,6 +467,7 @@ export const ThreatLogsPage: React.FC<ThreatLogsPageProps> = ({ onNavigate }) =>
               <SelectItem value="bot" text="Bot & Crawler" />
               <SelectItem value="rate" text="Rate Limiting" />
               <SelectItem value="protocol" text="Protocol Violation" />
+              <SelectItem value="acl_policies" text="ACL Policy" />
             </Select>
           </div>
 
@@ -586,7 +588,14 @@ export const ThreatLogsPage: React.FC<ThreatLogsPageProps> = ({ onNavigate }) =>
                             </TableCell>
 
                             <TableCell>
-                              <EventRuleCell rule={raw.rule_name} id={raw.rule_id} maxWidth="240px" />
+                              <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                                <EventRuleCell rule={raw.rule_name} id={raw.rule_id} maxWidth="240px" />
+                                {raw.category === 'acl_policies' && (
+                                  <Tag type="magenta" size="sm">
+                                    ACL Policy
+                                  </Tag>
+                                )}
+                              </div>
                             </TableCell>
 
                             <TableCell>
