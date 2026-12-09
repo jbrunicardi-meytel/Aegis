@@ -13,4 +13,5 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- ACL Policies: the country picker and composite exception editor now accept keyboard input. The policy modal is hidden while those dialogs are open so Carbon no longer keeps the underlying focus trap active and steals focus from their text fields.
 - Traffic Control now validates a candidate section configuration before persisting it, so invalid ACL Policies are rejected with HTTP 400 without being written to the configuration store.

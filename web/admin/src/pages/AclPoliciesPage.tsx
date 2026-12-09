@@ -417,6 +417,11 @@ export const AclPoliciesPage: React.FC = () => {
   const draftHasBlockCriteria =
     draft.block.countries.length + draft.block.urls.length + draft.block.ips.length > 0;
   const canSavePolicy = draft.hosts.length > 0;
+  // Carbon modals keep their focus-wrap active while open, so a modal stacked on
+  // top of this one cannot keep keyboard focus. Hide the policy modal while a
+  // child dialog (country picker or exception editor) is open; its draft state
+  // lives in this component and is preserved when it becomes visible again.
+  const policyModalOpen = isPolicyModalOpen && !isCountryDialogOpen && exceptionDialog === null;
 
   const resetExceptionDialog = () => {
     setExceptionDialog(null);
@@ -1157,7 +1162,7 @@ export const AclPoliciesPage: React.FC = () => {
       />
 
       <Modal
-        open={isPolicyModalOpen}
+        open={policyModalOpen}
         modalHeading={editingIndex === null ? 'Add ACL policy' : 'Edit ACL policy'}
         primaryButtonText={editingIndex === null ? 'Add ACL' : 'Save ACL'}
         secondaryButtonText="Cancel"
