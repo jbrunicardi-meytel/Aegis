@@ -22,14 +22,14 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/corazawaf/coraza/v3"
+	corazatypes "github.com/corazawaf/coraza/v3/types"
 	"github.com/divinelabio/aegis/internal/infra/requestctx"
 	"github.com/divinelabio/aegis/internal/infra/storage"
 	"github.com/divinelabio/aegis/internal/infra/telemetry"
 	"github.com/divinelabio/aegis/internal/infra/transport"
 	"github.com/divinelabio/aegis/internal/sections"
 	"github.com/google/uuid"
-	"github.com/corazawaf/coraza/v3"
-	corazatypes "github.com/corazawaf/coraza/v3/types"
 	"github.com/mitchellh/mapstructure"
 	"go.uber.org/zap"
 )
@@ -432,6 +432,7 @@ func (s *Section) Middleware(next http.Handler) http.Handler {
 		s.total.Add(1)
 		tx := engine.NewTransaction()
 		defer tx.Close()
+		s.applyRuleExclusions(tx, r)
 		clientIP := requestctx.ClientIP(r)
 		if clientIP == "" {
 			clientIP = remoteHost(r.RemoteAddr)

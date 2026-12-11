@@ -17,10 +17,21 @@ import (
 	"strings"
 	"time"
 
+	corazatypes "github.com/corazawaf/coraza/v3/types"
+	"github.com/corazawaf/coraza/v3/types/variables"
 	"github.com/divinelabio/aegis/internal/infra/requestctx"
 	"github.com/divinelabio/aegis/internal/infra/storage"
 	"github.com/google/uuid"
 )
+
+// transactionRuleRemover is implemented by Coraza's concrete transaction type.
+// RemoveRuleByID and RemoveRuleTargetByID are exported on that type but are not
+// part of the public types.Transaction interface, so they are reached through a
+// narrow interface assertion. A unit test guards this contract.
+type transactionRuleRemover interface {
+	RemoveRuleByID(id int)
+	RemoveRuleTargetByID(id int, variable variables.RuleVariable, key string)
+}
 
 func (s *Section) handleDashboard(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
@@ -756,10 +767,7 @@ func (s *Section) handleExclusionSuggest(w http.ResponseWriter, r *http.Request)
 }
 
 func (s *Section) excluded(r *http.Request) bool {
-	s.mu.RLock()
-	values := append([]CommunityExclusion(nil), s.exclusions...)
-	s.mu.RUnlock()
-	for _, exclusion := range values {
+	for _, exclusion := range s.exclusionSnapshot() {
 		if !exclusion.Enabled || exclusionExpired(exclusion.ExpiresAt) {
 			continue
 		}
@@ -768,56 +776,124 @@ func (s *Section) excluded(r *http.Request) bool {
 		if strings.TrimSpace(exclusion.RuleID) != "" {
 			continue
 		}
-		hasPaths := len(exclusion.Paths) > 0
-		hasIPs := len(exclusion.IPs) > 0
-		if !hasPaths && !hasIPs {
+		// Global exclusions must scope the bypass to at least one condition so a
+		// misconfigured entry cannot silently disable inspection for all traffic.
+		if len(exclusion.Paths) == 0 && len(exclusion.IPs) == 0 {
 			continue
 		}
-		pathMatched := false
-		if hasPaths {
-			for _, pattern := range exclusion.Paths {
-				if pathMatch(pattern, r.URL.Path) {
-					pathMatched = true
-					break
-				}
-			}
-		}
-		ipMatched := false
-		if hasIPs {
-			clientIP := requestctx.ClientIP(r)
-			if clientIP == "" {
-				clientIP = remoteHost(r.RemoteAddr)
-			}
-			parsedClientIP := net.ParseIP(clientIP)
-			for _, value := range exclusion.IPs {
-				value = strings.TrimSpace(value)
-				if value == clientIP {
-					ipMatched = true
-					break
-				}
-				if parsedClientIP != nil {
-					if _, network, err := net.ParseCIDR(value); err == nil && network.Contains(parsedClientIP) {
-						ipMatched = true
-						break
-					}
-				}
-			}
-		}
-		if hasPaths && hasIPs {
-			if pathMatched && ipMatched {
-				return true
-			}
-		} else if hasPaths {
-			if pathMatched {
-				return true
-			}
-		} else if hasIPs {
-			if ipMatched {
-				return true
-			}
+		if exclusionMatchesRequest(exclusion, r) {
+			return true
 		}
 	}
 	return false
+}
+
+// applyRuleExclusions removes the rules (or rule targets) referenced by
+// rule-specific exclusions that match the current request. It is invoked on the
+// transaction before Coraza evaluates any phase, so the removal applies to the
+// whole request without disabling the rest of the engine.
+func (s *Section) applyRuleExclusions(tx corazatypes.Transaction, r *http.Request) {
+	remover, ok := tx.(transactionRuleRemover)
+	if !ok {
+		return
+	}
+	for _, exclusion := range s.exclusionSnapshot() {
+		if !exclusion.Enabled || exclusionExpired(exclusion.ExpiresAt) {
+			continue
+		}
+		ruleID, err := strconv.Atoi(strings.TrimSpace(exclusion.RuleID))
+		if err != nil || ruleID <= 0 {
+			continue
+		}
+		if !exclusionMatchesRequest(exclusion, r) {
+			continue
+		}
+		if len(exclusion.Params) == 0 {
+			remover.RemoveRuleByID(ruleID)
+			continue
+		}
+		for _, rawTarget := range exclusion.Params {
+			variable, key, ok := parseExclusionTarget(rawTarget)
+			if !ok {
+				continue
+			}
+			remover.RemoveRuleTargetByID(ruleID, variable, key)
+		}
+	}
+}
+
+func (s *Section) exclusionSnapshot() []CommunityExclusion {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return append([]CommunityExclusion(nil), s.exclusions...)
+}
+
+func exclusionMatchesRequest(exclusion CommunityExclusion, r *http.Request) bool {
+	if len(exclusion.Paths) > 0 {
+		pathMatched := false
+		for _, pattern := range exclusion.Paths {
+			if pathMatch(strings.TrimSpace(pattern), r.URL.Path) {
+				pathMatched = true
+				break
+			}
+		}
+		if !pathMatched {
+			return false
+		}
+	}
+	if len(exclusion.IPs) > 0 {
+		clientIP := requestctx.ClientIP(r)
+		if clientIP == "" {
+			clientIP = remoteHost(r.RemoteAddr)
+		}
+		parsedClientIP := net.ParseIP(clientIP)
+		ipMatched := false
+		for _, value := range exclusion.IPs {
+			value = strings.TrimSpace(value)
+			if value == "" {
+				continue
+			}
+			if value == clientIP {
+				ipMatched = true
+				break
+			}
+			if parsedClientIP != nil {
+				if _, network, err := net.ParseCIDR(value); err == nil && network.Contains(parsedClientIP) {
+					ipMatched = true
+					break
+				}
+			}
+		}
+		if !ipMatched {
+			return false
+		}
+	}
+	return true
+}
+
+// parseExclusionTarget accepts either a bare parameter name (treated as
+// ARGS:<name>) or a full Coraza target such as "ARGS_POST:body".
+func parseExclusionTarget(raw string) (variables.RuleVariable, string, bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0, "", false
+	}
+	name, key := "", raw
+	if idx := strings.Index(raw, ":"); idx >= 0 {
+		name = strings.TrimSpace(raw[:idx])
+		key = strings.TrimSpace(raw[idx+1:])
+	}
+	if key == "" {
+		return 0, "", false
+	}
+	if name == "" {
+		return variables.Args, key, true
+	}
+	variable, err := variables.Parse(name)
+	if err != nil {
+		return 0, "", false
+	}
+	return variable, key, true
 }
 
 func exclusionExpired(raw string) bool {
@@ -888,6 +964,15 @@ func (s *Section) handleConfigTest(w http.ResponseWriter, r *http.Request) {
 
 	tx := engine.NewTransaction()
 	defer tx.Close()
+	testPath := testURI
+	if parsed, err := url.ParseRequestURI(testURI); err == nil && parsed.Path != "" {
+		testPath = parsed.Path
+	}
+	s.applyRuleExclusions(tx, &http.Request{
+		Method:     testMethod,
+		URL:        &url.URL{Path: testPath},
+		RemoteAddr: "127.0.0.1:0",
+	})
 	tx.ProcessConnection("127.0.0.1", 0, "", 0)
 	tx.ProcessURI(testURI, testMethod, "HTTP/1.1")
 	tx.AddRequestHeader("Host", "localhost")

@@ -5,6 +5,9 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/divinelabio/aegis/internal/infra/requestctx"
@@ -14,9 +17,9 @@ import (
 func TestMiddlewareSkipsWAFForWhitelistedRequest(t *testing.T) {
 	section := New(nil)
 	if err := section.Init(sections.SectionConfig{
-		Enabled:        true,
+		Enabled:         true,
 		ProtectionLevel: 3,
-		Settings:       map[string]interface{}{"engine": map[string]interface{}{"enable_crs": false}},
+		Settings:        map[string]interface{}{"engine": map[string]interface{}{"enable_crs": false}},
 	}); err != nil {
 		t.Fatalf("Init() error = %v", err)
 	}
@@ -52,6 +55,235 @@ func TestInitPreservesRuleIDsInExclusionsData(t *testing.T) {
 		if got := section.exclusions[index].RuleID; got != want {
 			t.Errorf("exclusions[%d].RuleID = %q, want %q", index, got, want)
 		}
+	}
+}
+
+func newWAFTestSection(t *testing.T, settings map[string]interface{}) *Section {
+	t.Helper()
+	section := New(nil)
+	if err := section.Init(sections.SectionConfig{Enabled: true, ProtectionLevel: 3, Settings: settings}); err != nil {
+		t.Fatalf("Init() error = %v", err)
+	}
+	return section
+}
+
+func runWAFRequest(t *testing.T, section *Section, request *http.Request) int {
+	t.Helper()
+	nextCalled := false
+	handler := section.Middleware(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		nextCalled = true
+		w.WriteHeader(http.StatusOK)
+	}))
+	recorder := httptest.NewRecorder()
+	handler.ServeHTTP(recorder, request)
+	if nextCalled {
+		return http.StatusOK
+	}
+	return recorder.Code
+}
+
+func TestCorazaTransactionSupportsRuleRemoval(t *testing.T) {
+	section := newWAFTestSection(t, map[string]interface{}{
+		"engine": map[string]interface{}{"enable_crs": false},
+	})
+	tx := section.waf.NewTransaction()
+	defer tx.Close()
+	if _, ok := tx.(transactionRuleRemover); !ok {
+		t.Fatal("coraza transaction no longer implements RemoveRuleByID/RemoveRuleTargetByID; rule-scoped exclusions would silently stop working")
+	}
+}
+
+func TestMiddlewareAppliesRuleScopedPathExclusion(t *testing.T) {
+	section := newWAFTestSection(t, map[string]interface{}{
+		"engine": map[string]interface{}{"enable_crs": false},
+		"custom_rules": []string{
+			`SecRule REQUEST_FILENAME "@endsWith .dll" "id:920440,phase:1,deny,status:403,msg:'dll blocked'"`,
+		},
+		"exclusions_data": []map[string]interface{}{
+			{
+				"id":      "excl-cookieauth",
+				"rule_id": "920440",
+				"paths":   []string{"/CookieAuth.dll"},
+				"enabled": true,
+			},
+		},
+	})
+
+	allowed := httptest.NewRequest(http.MethodGet, "http://nexus.grupocortefiel.com/CookieAuth.dll?GetLogon&reason=0", nil)
+	if got := runWAFRequest(t, section, allowed); got != http.StatusOK {
+		t.Fatalf("excluded path status = %d, want %d", got, http.StatusOK)
+	}
+
+	blocked := httptest.NewRequest(http.MethodGet, "http://nexus.grupocortefiel.com/other.dll", nil)
+	if got := runWAFRequest(t, section, blocked); got != http.StatusForbidden {
+		t.Fatalf("non-excluded path status = %d, want %d", got, http.StatusForbidden)
+	}
+}
+
+func TestMiddlewareIgnoresInactiveRuleScopedExclusion(t *testing.T) {
+	cases := []struct {
+		name      string
+		exclusion map[string]interface{}
+	}{
+		{
+			name: "disabled",
+			exclusion: map[string]interface{}{
+				"id": "excl-disabled", "rule_id": "920440", "paths": []string{"/test.dll"}, "enabled": false,
+			},
+		},
+		{
+			name: "expired",
+			exclusion: map[string]interface{}{
+				"id": "excl-expired", "rule_id": "920440", "paths": []string{"/test.dll"}, "enabled": true,
+				"expires_at": "2020-01-01T00:00:00Z",
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			section := newWAFTestSection(t, map[string]interface{}{
+				"engine": map[string]interface{}{"enable_crs": false},
+				"custom_rules": []string{
+					`SecRule REQUEST_FILENAME "@endsWith .dll" "id:920440,phase:1,deny,status:403,msg:'dll blocked'"`,
+				},
+				"exclusions_data": []map[string]interface{}{tc.exclusion},
+			})
+			request := httptest.NewRequest(http.MethodGet, "http://example.test/test.dll", nil)
+			if got := runWAFRequest(t, section, request); got != http.StatusForbidden {
+				t.Fatalf("inactive exclusion status = %d, want %d", got, http.StatusForbidden)
+			}
+		})
+	}
+}
+
+func TestMiddlewareAppliesRuleScopedParameterExclusion(t *testing.T) {
+	section := newWAFTestSection(t, map[string]interface{}{
+		"engine": map[string]interface{}{"enable_crs": false},
+		"custom_rules": []string{
+			`SecRule ARGS "@contains attack" "id:920500,phase:2,deny,status:403,msg:'argument blocked'"`,
+		},
+		"exclusions_data": []map[string]interface{}{
+			{
+				"id":      "excl-param",
+				"rule_id": "920500",
+				"params":  []string{"ARGS:safe"},
+				"enabled": true,
+			},
+		},
+	})
+
+	excluded := httptest.NewRequest(http.MethodPost, "http://example.test/form", strings.NewReader("safe=attack"))
+	excluded.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	if got := runWAFRequest(t, section, excluded); got != http.StatusOK {
+		t.Fatalf("excluded parameter status = %d, want %d", got, http.StatusOK)
+	}
+
+	blocked := httptest.NewRequest(http.MethodPost, "http://example.test/form", strings.NewReader("danger=attack"))
+	blocked.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	if got := runWAFRequest(t, section, blocked); got != http.StatusForbidden {
+		t.Fatalf("non-excluded parameter status = %d, want %d", got, http.StatusForbidden)
+	}
+}
+
+func TestMiddlewareAppliesRuleScopedIPExclusion(t *testing.T) {
+	section := newWAFTestSection(t, map[string]interface{}{
+		"engine": map[string]interface{}{"enable_crs": false},
+		"custom_rules": []string{
+			`SecRule REQUEST_FILENAME "@endsWith .dll" "id:920440,phase:1,deny,status:403,msg:'dll blocked'"`,
+		},
+		"exclusions_data": []map[string]interface{}{
+			{
+				"id":      "excl-ip",
+				"rule_id": "920440",
+				"ips":     []string{"148.3.205.57"},
+				"enabled": true,
+			},
+		},
+	})
+
+	allowed := httptest.NewRequest(http.MethodGet, "http://example.test/test.dll", nil)
+	allowed.RemoteAddr = "148.3.205.57:443"
+	if got := runWAFRequest(t, section, allowed); got != http.StatusOK {
+		t.Fatalf("excluded IP status = %d, want %d", got, http.StatusOK)
+	}
+
+	blocked := httptest.NewRequest(http.MethodGet, "http://example.test/test.dll", nil)
+	blocked.RemoteAddr = "198.51.100.7:443"
+	if got := runWAFRequest(t, section, blocked); got != http.StatusForbidden {
+		t.Fatalf("non-excluded IP status = %d, want %d", got, http.StatusForbidden)
+	}
+}
+
+func TestConfigTestAppliesRuleScopedExclusion(t *testing.T) {
+	section := newWAFTestSection(t, map[string]interface{}{
+		"engine": map[string]interface{}{"enable_crs": false},
+		"custom_rules": []string{
+			`SecRule REQUEST_FILENAME "@endsWith .dll" "id:920440,phase:1,deny,status:403,msg:'dll blocked'"`,
+		},
+		"exclusions_data": []map[string]interface{}{
+			{
+				"id":      "excl-cookieauth",
+				"rule_id": "920440",
+				"paths":   []string{"/CookieAuth.dll"},
+				"enabled": true,
+			},
+		},
+	})
+
+	request := httptest.NewRequest(http.MethodPost, "/api/sections/waf_core/config/test", strings.NewReader(`{"method":"GET","uri":"/CookieAuth.dll"}`))
+	recorder := httptest.NewRecorder()
+	section.handleConfigTest(recorder, request)
+
+	var response struct {
+		Blocked bool `json:"blocked"`
+	}
+	if err := json.Unmarshal(recorder.Body.Bytes(), &response); err != nil {
+		t.Fatalf("decode config test response: %v (body %q)", err, recorder.Body.String())
+	}
+	if response.Blocked {
+		t.Fatalf("config test reported a block for an excluded path: %s", recorder.Body.String())
+	}
+}
+
+func TestMiddlewareAppliesCRSRulePathExclusion(t *testing.T) {
+	repoRoot, err := filepath.Abs(filepath.Join("..", "..", ".."))
+	if err != nil {
+		t.Fatal(err)
+	}
+	crsPath := filepath.Join(repoRoot, "data", "rules", "crs")
+	setupPath := filepath.Join(repoRoot, "data", "rules", "crs-setup.conf")
+	if _, err := os.Stat(crsPath); err != nil {
+		t.Skipf("CRS rules not available: %v", err)
+	}
+	settings := func(withExclusion bool) map[string]interface{} {
+		values := map[string]interface{}{
+			"engine": map[string]interface{}{
+				"enable_crs":     true,
+				"crs_path":       crsPath,
+				"crs_setup_path": setupPath,
+			},
+		}
+		if withExclusion {
+			values["exclusions_data"] = []map[string]interface{}{
+				{
+					"id":      "excl-cookieauth",
+					"rule_id": "920440",
+					"paths":   []string{"/CookieAuth.dll"},
+					"enabled": true,
+				},
+			}
+		}
+		return values
+	}
+
+	blocked := httptest.NewRequest(http.MethodGet, "http://nexus.grupocortefiel.com/CookieAuth.dll?GetLogon&reason=0&formdir=5", nil)
+	if got := runWAFRequest(t, newWAFTestSection(t, settings(false)), blocked); got != http.StatusForbidden {
+		t.Fatalf("CRS status without exclusion = %d, want %d", got, http.StatusForbidden)
+	}
+
+	allowed := httptest.NewRequest(http.MethodGet, "http://nexus.grupocortefiel.com/CookieAuth.dll?GetLogon&reason=0&formdir=5", nil)
+	if got := runWAFRequest(t, newWAFTestSection(t, settings(true)), allowed); got != http.StatusOK {
+		t.Fatalf("CRS status with exclusion = %d, want %d", got, http.StatusOK)
 	}
 }
 

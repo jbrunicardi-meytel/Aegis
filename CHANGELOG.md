@@ -13,5 +13,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- WAF Core rule-specific exclusions now take effect: exclusions with a Rule ID remove that rule (or the listed parameter targets) only for requests matching the configured paths/IPs, without disabling the rest of the engine. Previously these exclusions were stored but never applied, so matching traffic kept being blocked.
 - ACL Policies: the country picker and composite exception editor now accept keyboard input. The policy modal is hidden while those dialogs are open so Carbon no longer keeps the underlying focus trap active and steals focus from their text fields.
 - Traffic Control now validates a candidate section configuration before persisting it, so invalid ACL Policies are rejected with HTTP 400 without being written to the configuration store.
