@@ -651,17 +651,16 @@ func GetTrafficAnalyticsHealth() TrafficAnalyticsHealth {
 		return health
 	}
 	health.Message = "No Traffic Control analytics events have been recorded yet"
-	var count uint64
 	var last uint32
 	err := DB.QueryRow(`
-		SELECT count(), toUnixTimestamp(max(timestamp))
+		SELECT toUnixTimestamp(max(timestamp))
 		FROM section_events
-		WHERE section = 'traffic_control'`).Scan(&count, &last)
+		WHERE section = 'traffic_control'`).Scan(&last)
 	if err != nil {
 		health.Message = "Unable to read Traffic Control analytics freshness"
 		return health
 	}
-	if count == 0 || last == 0 {
+	if last == 0 {
 		health.FreshnessStatus = "empty"
 		return health
 	}

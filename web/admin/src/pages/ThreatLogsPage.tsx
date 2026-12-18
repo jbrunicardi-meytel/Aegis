@@ -146,7 +146,7 @@ export const ThreatLogsPage: React.FC<ThreatLogsPageProps> = ({ onNavigate }) =>
   const [notification, setNotification] = useState<{ kind: 'success' | 'error' | 'info'; message: string } | null>(null);
 
   const [searchQuery, setSearchQuery] = useState<string>('');
-  const [timeWindow, setTimeWindow] = useState<string>('24h');
+  const [timeWindow, setTimeWindow] = useState<string>('1h');
   const [decisionFilter, setDecisionFilter] = useState<string>('all');
   const [severityFilter, setSeverityFilter] = useState<string>('all');
   const [categoryFilter, setCategoryFilter] = useState<string>('all');
@@ -286,7 +286,7 @@ export const ThreatLogsPage: React.FC<ThreatLogsPageProps> = ({ onNavigate }) =>
 
   const handleResetFilters = () => {
     setSearchQuery('');
-    setTimeWindow('24h');
+    setTimeWindow('1h');
     setDecisionFilter('all');
     setSeverityFilter('all');
     setCategoryFilter('all');

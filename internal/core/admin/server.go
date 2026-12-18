@@ -676,6 +676,7 @@ func (s *AdminServer) Start() error {
 	if s.identityMW != nil {
 		handler = s.identityMW(handler)
 	}
+	handler = analyticsWriteDeadlineMiddleware(handler)
 
 	server := &http.Server{
 		Addr:              addr,
@@ -687,6 +688,35 @@ func (s *AdminServer) Start() error {
 		MaxHeaderBytes:    configuredAdminMaxHeaderBytes(s.config.MaxHeaderBytes),
 	}
 	return server.ListenAndServe()
+}
+
+// analyticsWriteDeadlineTimeout slightly exceeds the 2-minute analytics handler
+// budget so the server write deadline lets the handler finish (or write its own
+// timeout error) before the connection deadline closes the response. It is
+// applied only to the analytics dashboard endpoints; the rest of the admin
+// server keeps the configured WriteTimeout.
+const analyticsWriteDeadlineTimeout = 2*time.Minute + 30*time.Second
+
+func analyticsWriteDeadlineMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if isAnalyticsDashboardPath(r.URL.Path) {
+			_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(analyticsWriteDeadlineTimeout))
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func isAnalyticsDashboardPath(path string) bool {
+	switch {
+	case path == "/api/security/dashboard" || strings.HasPrefix(path, "/api/security/dashboard/"):
+		return true
+	case path == "/api/traffic-events" || strings.HasPrefix(path, "/api/traffic-events/"):
+		return true
+	case path == "/api/logs" || strings.HasPrefix(path, "/api/logs/"):
+		return true
+	default:
+		return false
+	}
 }
 
 func configuredAdminTimeout(raw string, fallback time.Duration) time.Duration {

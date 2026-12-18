@@ -162,6 +162,11 @@ func GetTrafficEventsDashboardContext(ctx context.Context, q TrafficEventsQuery)
 	if DB == nil {
 		return dashboard, nil
 	}
+	release, err := acquireAnalyticsDashboardSlot(ctx)
+	if err != nil {
+		return dashboard, err
+	}
+	defer release()
 
 	var (
 		summary       TrafficEventsSummary
@@ -265,7 +270,9 @@ func getTrafficEventsSummaryContext(ctx context.Context, q TrafficEventsQuery) (
 		return summary, err
 	}
 	args = append([]any{time.Now().UTC().Add(-time.Minute)}, args...)
-	row := DB.QueryRowContext(ctx, `
+	queryCtx, cancel := analyticsQueryContext(ctx)
+	defer cancel()
+	row := DB.QueryRowContext(queryCtx, `
 		SELECT
 			count(),
 			COALESCE(sum(CASE WHEN status_code >= 200 AND status_code < 300 THEN 1 ELSE 0 END), 0),
@@ -281,7 +288,7 @@ func getTrafficEventsSummaryContext(ctx context.Context, q TrafficEventsQuery) (
 			count(DISTINCT CASE WHEN country != '' THEN country END),
 			COALESCE(sum(toInt64OrZero(JSONExtractString(metadata, 'bytes_sent'))), 0),
 			COALESCE(toUnixTimestamp(max(timestamp)), 0),
-			(SELECT count() FROM section_events WHERE timestamp >= ?)
+			(SELECT count() FROM section_events WHERE section = 'traffic' AND timestamp >= ?)
 		FROM section_events `+where, args...)
 	var total, s2, s3, s4, s5, s403, s404, s500, uniqueIPs, uniqueCountries, totalBytes uint64
 	var currentRPSCount uint64
@@ -323,7 +330,9 @@ func getTrafficEventsTimeseriesContext(ctx context.Context, q TrafficEventsQuery
 	if err != nil {
 		return nil, err
 	}
-	rows, err := DB.QueryContext(ctx, `
+	queryCtx, cancel := analyticsQueryContext(ctx)
+	defer cancel()
+	rows, err := DB.QueryContext(queryCtx, `
 		SELECT toUnixTimestamp(bucket), status_class, count(), COALESCE(avg(latency_ms), 0), COALESCE(quantile(0.95)(latency_ms), 0)
 		FROM (
 			SELECT `+bucketExpression(interval)+` AS bucket, `+trafficStatusClassSQL()+` AS status_class, latency_ms
@@ -445,7 +454,9 @@ func getTrafficEventsBreakdownContext(ctx context.Context, q TrafficEventsQuery,
 	}
 	limit := NormalizeWAFLimit(q.Limit, 10, 100)
 	args = append(args, limit)
-	rows, err := DB.QueryContext(ctx, fmt.Sprintf(`
+	queryCtx, cancel := analyticsQueryContext(ctx)
+	defer cancel()
+	rows, err := DB.QueryContext(queryCtx, fmt.Sprintf(`
 		SELECT %s AS key, %s AS label, count(), COALESCE(sum(CASE WHEN status_code >= 400 THEN 1 ELSE 0 END), 0), COALESCE(sum(CASE WHEN status_code = 403 THEN 1 ELSE 0 END), 0), COALESCE(toUnixTimestamp(max(timestamp)), 0), COALESCE(avg(latency_ms), 0)
 		FROM section_events %s AND %s != ''
 		GROUP BY key, label
@@ -526,7 +537,9 @@ func getTrafficEventsDashboardBreakdownsContext(ctx context.Context, q TrafficEv
 		args = append(args, whereArgs...)
 		args = append(args, limit)
 	}
-	rows, err := DB.QueryContext(ctx, `
+	queryCtx, cancel := analyticsQueryContext(ctx)
+	defer cancel()
+	rows, err := DB.QueryContext(queryCtx, `
 		SELECT dimension, item_key, item_label, item_count, error_count, denied_count, last_seen, avg_latency
 		FROM (`+strings.Join(branches, "\nUNION ALL\n")+`)
 		ORDER BY dimension ASC, item_count DESC`, args...)
@@ -580,7 +593,9 @@ func getTrafficEventsMapContext(ctx context.Context, q TrafficEventsQuery) ([]Tr
 	if err != nil {
 		return nil, err
 	}
-	rows, err := DB.QueryContext(ctx, `
+	queryCtx, cancel := analyticsQueryContext(ctx)
+	defer cancel()
+	rows, err := DB.QueryContext(queryCtx, `
 		SELECT country, count(), COALESCE(sum(CASE WHEN status_code >= 400 THEN 1 ELSE 0 END), 0), COALESCE(sum(CASE WHEN status_code = 403 THEN 1 ELSE 0 END), 0)
 		FROM section_events `+where+` AND country != ''
 		GROUP BY country
@@ -616,7 +631,11 @@ func getTrafficEventsMapContext(ctx context.Context, q TrafficEventsQuery) ([]Tr
 }
 
 func GetTrafficEvents(q TrafficEventsQuery) (TrafficEventsPage, error) {
-	return getTrafficEventsContext(context.Background(), q)
+	return GetTrafficEventsContext(context.Background(), q)
+}
+
+func GetTrafficEventsContext(ctx context.Context, q TrafficEventsQuery) (TrafficEventsPage, error) {
+	return getTrafficEventsContext(ctx, q)
 }
 
 func getTrafficEventsContext(ctx context.Context, q TrafficEventsQuery) (TrafficEventsPage, error) {
@@ -647,7 +666,9 @@ func getTrafficEventsContext(ctx context.Context, q TrafficEventsQuery) (Traffic
 		order = "ASC"
 	}
 	args = append(args, q.Limit)
-	rows, err := DB.QueryContext(ctx, `
+	queryCtx, cancel := analyticsQueryContext(ctx)
+	defer cancel()
+	rows, err := DB.QueryContext(queryCtx, `
 		SELECT id, toUnixTimestamp(timestamp), client_ip, country, JSONExtractString(metadata, 'host'), method, path, status_code,
 		       `+trafficStatusClassSQL()+`, action, user_agent, user_agent_family, latency_ms, request_id, metadata
 		FROM section_events `+where+`
@@ -685,14 +706,15 @@ func getTrafficEventsHealthContext(ctx context.Context) TrafficAnalyticsHealth {
 		return health
 	}
 	health.Message = "No Traffic Events have been recorded yet"
-	var count uint64
 	var last uint32
-	err := DB.QueryRowContext(ctx, `SELECT count(), toUnixTimestamp(max(timestamp)) FROM section_events WHERE section = 'traffic'`).Scan(&count, &last)
+	queryCtx, cancel := analyticsQueryContext(ctx)
+	defer cancel()
+	err := DB.QueryRowContext(queryCtx, `SELECT toUnixTimestamp(max(timestamp)) FROM section_events WHERE section = 'traffic'`).Scan(&last)
 	if err != nil {
 		health.Message = "Unable to read Traffic Events freshness"
 		return health
 	}
-	if count == 0 || last == 0 {
+	if last == 0 {
 		health.FreshnessStatus = "empty"
 		return health
 	}

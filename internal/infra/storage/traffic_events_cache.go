@@ -84,7 +84,7 @@ func (c *trafficEventsDashboardCache) get(ctx context.Context, q TrafficEventsQu
 	call.dashboard = cloneTrafficEventsDashboard(dashboard)
 	call.err = err
 	delete(c.inflight, key)
-	if err == nil {
+	if err == nil && len(dashboard.Warnings) == 0 {
 		c.evictOneEntryIfFull()
 		c.entries[key] = trafficEventsDashboardCacheEntry{
 			dashboard: cloneTrafficEventsDashboard(dashboard),
@@ -97,7 +97,7 @@ func (c *trafficEventsDashboardCache) get(ctx context.Context, q TrafficEventsQu
 }
 
 func cacheableTrafficEventsDashboardQuery(q TrafficEventsQuery) bool {
-	return q.Status == "" && q.StatusClass == "" && q.IP == "" && q.Country == "" &&
+	return q.Section == "" && q.Status == "" && q.StatusClass == "" && q.IP == "" && q.Country == "" &&
 		q.Method == "" && q.Host == "" && q.Path == "" && q.UserAgent == "" &&
 		q.JA3 == "" && q.JA4 == "" && q.ASN == "" && q.Route == "" && q.Upstream == "" &&
 		q.HTTPVersion == "" && q.TLSVersion == "" && q.IPVersion == "" && q.ContentType == "" &&

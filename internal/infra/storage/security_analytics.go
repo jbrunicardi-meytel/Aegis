@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"fmt"
@@ -38,6 +39,13 @@ var securityAnalyticsDashboardSections = []string{
 // It keeps the WAF dashboard wire shape so the existing operator UI can retain
 // its layout while its values come from every security section.
 func GetSecurityAnalyticsDashboard(q WAFAnalyticsQuery) (WAFAnalyticsDashboard, error) {
+	return GetSecurityAnalyticsDashboardContext(context.Background(), q)
+}
+
+func GetSecurityAnalyticsDashboardContext(ctx context.Context, q WAFAnalyticsQuery) (WAFAnalyticsDashboard, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	q.Sections = append([]string{}, securityAnalyticsSections...)
 	dashboard := WAFAnalyticsDashboard{
 		Timeseries: []WAFTimeseriesPoint{},
@@ -45,22 +53,38 @@ func GetSecurityAnalyticsDashboard(q WAFAnalyticsQuery) (WAFAnalyticsDashboard, 
 		Events:     WAFAnalyticsEventsPage{Events: []WAFAnalyticsEvent{}},
 		Warnings:   []string{},
 	}
+	if err := ctx.Err(); err != nil {
+		return dashboard, err
+	}
+	if _, _, err := buildWAFAnalyticsWhere(q); err != nil {
+		return dashboard, err
+	}
+	if _, err := ResolveWAFAnalyticsInterval(q.Window, q.Interval); err != nil {
+		return dashboard, err
+	}
+	if DB != nil {
+		release, err := acquireAnalyticsDashboardSlot(ctx)
+		if err != nil {
+			return dashboard, err
+		}
+		defer release()
+	}
 
-	summary, err := GetWAFAnalyticsSummary(q)
+	summary, err := GetWAFAnalyticsSummaryContext(ctx, q)
 	if err != nil {
 		return dashboard, err
 	}
 	dashboard.Summary = summary
 	dashboard.Summary.DroppedEvents = DroppedEvents()
 
-	timeseries, err := GetWAFAnalyticsTimeseries(q)
+	timeseries, err := GetWAFAnalyticsTimeseriesContext(ctx, q)
 	if err != nil {
 		return dashboard, err
 	}
 	dashboard.Timeseries = timeseries
 
 	for _, dimension := range []string{"rules", "countries", "ips", "paths", "hosts", "actions", "sections"} {
-		items, err := GetWAFAnalyticsBreakdown(q, dimension)
+		items, err := GetWAFAnalyticsBreakdownContext(ctx, q, dimension)
 		if err != nil {
 			return dashboard, err
 		}
@@ -72,19 +96,19 @@ func GetSecurityAnalyticsDashboard(q WAFAnalyticsQuery) (WAFAnalyticsDashboard, 
 		dashboard.Breakdowns[dimension] = items
 	}
 
-	categories, err := getSecurityMetadataBreakdown(q, securityBreakdownCategories)
+	categories, err := getSecurityMetadataBreakdownContext(ctx, q, securityBreakdownCategories)
 	if err != nil {
 		return dashboard, err
 	}
-	severities, err := getSecurityMetadataBreakdown(q, securityBreakdownSeverities)
+	severities, err := getSecurityMetadataBreakdownContext(ctx, q, securityBreakdownSeverities)
 	if err != nil {
 		return dashboard, err
 	}
-	signals, err := getSecurityMetadataBreakdown(q, securityBreakdownSignals)
+	signals, err := getSecurityMetadataBreakdownContext(ctx, q, securityBreakdownSignals)
 	if err != nil {
 		return dashboard, err
 	}
-	scoreBands, err := GetWAFAnomalyScoreBands(q)
+	scoreBands, err := GetWAFAnomalyScoreBandsContext(ctx, q)
 	if err != nil {
 		return dashboard, err
 	}
@@ -109,18 +133,18 @@ func GetSecurityAnalyticsDashboard(q WAFAnalyticsQuery) (WAFAnalyticsDashboard, 
 		"severities": severities,
 	})
 
-	sectionAnalytics, err := getSecurityAnalyticsSectionAnalytics(q)
+	sectionAnalytics, err := getSecurityAnalyticsSectionAnalyticsContext(ctx, q)
 	if err != nil {
 		return dashboard, err
 	}
 	dashboard.SectionAnalytics = sectionAnalytics
 
-	events, err := GetSecurityAnalyticsEvents(q)
+	events, err := GetSecurityAnalyticsEventsContext(ctx, q)
 	if err != nil {
 		return dashboard, err
 	}
 	dashboard.Events = events
-	dashboard.Health = getSecurityAnalyticsHealth(q)
+	dashboard.Health = getSecurityAnalyticsHealthContext(ctx, q)
 	dashboard.InspectionCoverage = WAFInspectionCoverage{
 		RequestInspectedCount: summary.TotalRequests,
 		DroppedEvents:         dashboard.Health.DroppedEvents,
@@ -131,7 +155,56 @@ func GetSecurityAnalyticsDashboard(q WAFAnalyticsQuery) (WAFAnalyticsDashboard, 
 }
 
 func getSecurityAnalyticsSectionAnalytics(q WAFAnalyticsQuery) ([]SecuritySectionAnalytics, error) {
-	return getSecurityAnalyticsSourceBreakdowns(q)
+	return getSecurityAnalyticsSectionAnalyticsContext(context.Background(), q)
+}
+
+func getSecurityAnalyticsSectionAnalyticsContext(ctx context.Context, q WAFAnalyticsQuery) ([]SecuritySectionAnalytics, error) {
+	activeSections, err := getActiveSecurityAnalyticsSections(ctx, q)
+	if err != nil {
+		return nil, err
+	}
+	return getSecurityAnalyticsSourceBreakdownsContext(ctx, q, activeSections)
+}
+
+func getActiveSecurityAnalyticsSections(ctx context.Context, q WAFAnalyticsQuery) ([]string, error) {
+	if DB == nil {
+		return []string{}, nil
+	}
+	detectQuery := q
+	detectQuery.Sections = append([]string{}, securityAnalyticsDashboardSections...)
+	detectQuery.Section = ""
+	where, args, err := buildWAFAnalyticsWhere(detectQuery)
+	if err != nil {
+		return nil, err
+	}
+	queryCtx, cancel := analyticsQueryContext(ctx)
+	defer cancel()
+	rows, err := DB.QueryContext(queryCtx, `SELECT section, count() FROM section_events `+where+` GROUP BY section`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	present := map[string]bool{}
+	for rows.Next() {
+		var section string
+		var count uint64
+		if err := rows.Scan(&section, &count); err != nil {
+			return nil, err
+		}
+		if count > 0 {
+			present[section] = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	active := make([]string, 0, len(securityAnalyticsDashboardSections))
+	for _, section := range securityAnalyticsDashboardSections {
+		if present[section] {
+			active = append(active, section)
+		}
+	}
+	return active, nil
 }
 
 func newSecuritySectionAnalytics(section string) SecuritySectionAnalytics {
@@ -316,6 +389,10 @@ type securitySourceBreakdownSpec struct {
 }
 
 func getSecurityAnalyticsSourceBreakdowns(q WAFAnalyticsQuery) ([]SecuritySectionAnalytics, error) {
+	return getSecurityAnalyticsSourceBreakdownsContext(context.Background(), q, securityAnalyticsDashboardSections)
+}
+
+func getSecurityAnalyticsSourceBreakdownsContext(ctx context.Context, q WAFAnalyticsQuery, sections []string) ([]SecuritySectionAnalytics, error) {
 	specifications := map[string][]securitySourceBreakdownSpec{
 		"waf_core": {
 			{Key: "attack_types", Label: "Attack types", Dimension: "categories"},
@@ -427,8 +504,11 @@ func getSecurityAnalyticsSourceBreakdowns(q WAFAnalyticsQuery) ([]SecuritySectio
 		},
 	}
 
-	analytics := make([]SecuritySectionAnalytics, 0, len(securityAnalyticsDashboardSections))
-	for _, section := range securityAnalyticsDashboardSections {
+	analytics := make([]SecuritySectionAnalytics, 0, len(sections))
+	if len(sections) == 0 {
+		return analytics, nil
+	}
+	for _, section := range sections {
 		sourceQuery := q
 		sourceQuery.Sections = []string{section}
 		sourceQuery.Section = section
@@ -439,7 +519,7 @@ func getSecurityAnalyticsSourceBreakdowns(q WAFAnalyticsQuery) ([]SecuritySectio
 			if specification.Action != "" {
 				breakdownQuery.Action = specification.Action
 			}
-			items, err := getSecurityAnalyticsSourceBreakdown(breakdownQuery, specification)
+			items, err := getSecurityAnalyticsSourceBreakdownContext(ctx, breakdownQuery, specification)
 			if err != nil {
 				return nil, err
 			}
@@ -455,24 +535,32 @@ func getSecurityAnalyticsSourceBreakdowns(q WAFAnalyticsQuery) ([]SecuritySectio
 }
 
 func getSecurityAnalyticsSourceBreakdown(q WAFAnalyticsQuery, specification securitySourceBreakdownSpec) ([]WAFBreakdownItem, error) {
+	return getSecurityAnalyticsSourceBreakdownContext(context.Background(), q, specification)
+}
+
+func getSecurityAnalyticsSourceBreakdownContext(ctx context.Context, q WAFAnalyticsQuery, specification securitySourceBreakdownSpec) ([]WAFBreakdownItem, error) {
 	if len(specification.MetadataKeys) > 0 {
-		return getSecurityMetadataKeyBreakdown(q, specification.MetadataKeys...)
+		return getSecurityMetadataKeyBreakdownContext(ctx, q, specification.MetadataKeys...)
 	}
 	switch specification.Dimension {
 	case "score_bands":
-		return GetWAFAnomalyScoreBands(q)
+		return GetWAFAnomalyScoreBandsContext(ctx, q)
 	case "categories":
-		return getSecurityMetadataBreakdown(q, securityBreakdownCategories)
+		return getSecurityMetadataBreakdownContext(ctx, q, securityBreakdownCategories)
 	case "severities":
-		return getSecurityMetadataBreakdown(q, securityBreakdownSeverities)
+		return getSecurityMetadataBreakdownContext(ctx, q, securityBreakdownSeverities)
 	case "signals":
-		return getSecurityMetadataBreakdown(q, securityBreakdownSignals)
+		return getSecurityMetadataBreakdownContext(ctx, q, securityBreakdownSignals)
 	default:
-		return GetWAFAnalyticsBreakdown(q, specification.Dimension)
+		return GetWAFAnalyticsBreakdownContext(ctx, q, specification.Dimension)
 	}
 }
 
 func getSecurityMetadataKeyBreakdown(q WAFAnalyticsQuery, metadataKeys ...string) ([]WAFBreakdownItem, error) {
+	return getSecurityMetadataKeyBreakdownContext(context.Background(), q, metadataKeys...)
+}
+
+func getSecurityMetadataKeyBreakdownContext(ctx context.Context, q WAFAnalyticsQuery, metadataKeys ...string) ([]WAFBreakdownItem, error) {
 	if DB == nil {
 		return []WAFBreakdownItem{}, nil
 	}
@@ -480,9 +568,13 @@ func getSecurityMetadataKeyBreakdown(q WAFAnalyticsQuery, metadataKeys ...string
 	if err != nil {
 		return nil, err
 	}
-	rows, err := DB.Query(`
-		SELECT `+normalizedActionSQL()+`, toUnixTimestamp(timestamp), score, latency_ms, metadata
-		FROM section_events `+where, args...)
+	queryCtx, cancel := analyticsQueryContext(ctx)
+	defer cancel()
+	rows, err := DB.QueryContext(queryCtx, `
+		SELECT `+normalizedActionSQL()+` AS norm_action, COALESCE(metadata, '') AS raw_metadata,
+		       count(), toUnixTimestamp(max(timestamp)), COALESCE(SUM(score), 0), COALESCE(SUM(latency_ms), 0)
+		FROM section_events `+where+`
+		GROUP BY norm_action, raw_metadata`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -492,10 +584,10 @@ func getSecurityMetadataKeyBreakdown(q WAFAnalyticsQuery, metadataKeys ...string
 	var total int64
 	for rows.Next() {
 		var action, rawMetadata string
-		var timestamp int64
-		var score int32
-		var latency int64
-		if err := rows.Scan(&action, &timestamp, &score, &latency, &rawMetadata); err != nil {
+		var groupCount uint64
+		var lastSeen uint32
+		var scoreSum, latencySum int64
+		if err := rows.Scan(&action, &rawMetadata, &groupCount, &lastSeen, &scoreSum, &latencySum); err != nil {
 			return nil, err
 		}
 		metadata := map[string]string{}
@@ -510,19 +602,19 @@ func getSecurityMetadataKeyBreakdown(q WAFAnalyticsQuery, metadataKeys ...string
 				item = &WAFBreakdownItem{Key: key, Label: formatWAFBreakdownLabel("", key)}
 				items[key] = item
 			}
-			item.Count++
+			item.Count += int64(groupCount)
 			if action == "block" {
-				item.Blocked++
+				item.Blocked += int64(groupCount)
 			}
 			if action == "detect" {
-				item.Detected++
+				item.Detected += int64(groupCount)
 			}
-			if int64(timestamp) > item.LastSeen {
-				item.LastSeen = int64(timestamp)
+			if int64(lastSeen) > item.LastSeen {
+				item.LastSeen = int64(lastSeen)
 			}
-			item.AvgScore += float64(score)
-			item.AvgLatencyMs += float64(latency)
-			total++
+			item.AvgScore += float64(scoreSum)
+			item.AvgLatencyMs += float64(latencySum)
+			total += int64(groupCount)
 		}
 	}
 	if err := rows.Err(); err != nil {
@@ -572,6 +664,10 @@ const (
 )
 
 func getSecurityMetadataBreakdown(q WAFAnalyticsQuery, kind securityBreakdownKind) ([]WAFBreakdownItem, error) {
+	return getSecurityMetadataBreakdownContext(context.Background(), q, kind)
+}
+
+func getSecurityMetadataBreakdownContext(ctx context.Context, q WAFAnalyticsQuery, kind securityBreakdownKind) ([]WAFBreakdownItem, error) {
 	if DB == nil {
 		return []WAFBreakdownItem{}, nil
 	}
@@ -579,9 +675,13 @@ func getSecurityMetadataBreakdown(q WAFAnalyticsQuery, kind securityBreakdownKin
 	if err != nil {
 		return nil, err
 	}
-	rows, err := DB.Query(`
-		SELECT section, `+normalizedActionSQL()+`, toUnixTimestamp(timestamp), score, latency_ms, rule_id, rule_name, metadata
-		FROM section_events `+where, args...)
+	queryCtx, cancel := analyticsQueryContext(ctx)
+	defer cancel()
+	rows, err := DB.QueryContext(queryCtx, `
+		SELECT section, `+normalizedActionSQL()+` AS norm_action, rule_id, rule_name, COALESCE(metadata, '') AS raw_metadata,
+		       count(), toUnixTimestamp(max(timestamp)), COALESCE(SUM(score), 0), COALESCE(SUM(latency_ms), 0)
+		FROM section_events `+where+`
+		GROUP BY section, norm_action, rule_id, rule_name, raw_metadata`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -591,10 +691,10 @@ func getSecurityMetadataBreakdown(q WAFAnalyticsQuery, kind securityBreakdownKin
 	var total int64
 	for rows.Next() {
 		var section, action, ruleID, ruleName, rawMetadata string
-		var timestamp int64
-		var score int32
-		var latency int64
-		if err := rows.Scan(&section, &action, &timestamp, &score, &latency, &ruleID, &ruleName, &rawMetadata); err != nil {
+		var groupCount uint64
+		var lastSeen uint32
+		var scoreSum, latencySum int64
+		if err := rows.Scan(&section, &action, &ruleID, &ruleName, &rawMetadata, &groupCount, &lastSeen, &scoreSum, &latencySum); err != nil {
 			return nil, err
 		}
 		metadata := map[string]string{}
@@ -609,19 +709,19 @@ func getSecurityMetadataBreakdown(q WAFAnalyticsQuery, kind securityBreakdownKin
 				item = &WAFBreakdownItem{Key: key, Label: formatSecurityBreakdownLabel(kind, key)}
 				items[key] = item
 			}
-			item.Count++
+			item.Count += int64(groupCount)
 			if action == "block" {
-				item.Blocked++
+				item.Blocked += int64(groupCount)
 			}
 			if action == "detect" {
-				item.Detected++
+				item.Detected += int64(groupCount)
 			}
-			if int64(timestamp) > item.LastSeen {
-				item.LastSeen = int64(timestamp)
+			if int64(lastSeen) > item.LastSeen {
+				item.LastSeen = int64(lastSeen)
 			}
-			item.AvgScore += float64(score)
-			item.AvgLatencyMs += float64(latency)
-			total++
+			item.AvgScore += float64(scoreSum)
+			item.AvgLatencyMs += float64(latencySum)
+			total += int64(groupCount)
 		}
 	}
 	if err := rows.Err(); err != nil {
@@ -725,6 +825,10 @@ func securityAnalyticsSectionLabel(section string) string {
 }
 
 func GetSecurityAnalyticsEvents(q WAFAnalyticsQuery) (WAFAnalyticsEventsPage, error) {
+	return GetSecurityAnalyticsEventsContext(context.Background(), q)
+}
+
+func GetSecurityAnalyticsEventsContext(ctx context.Context, q WAFAnalyticsQuery) (WAFAnalyticsEventsPage, error) {
 	page := WAFAnalyticsEventsPage{Events: []WAFAnalyticsEvent{}}
 	if DB == nil {
 		return page, nil
@@ -755,7 +859,9 @@ func GetSecurityAnalyticsEvents(q WAFAnalyticsQuery) (WAFAnalyticsEventsPage, er
 		order = "ASC"
 	}
 	args = append(args, q.Limit)
-	rows, err := DB.Query(`
+	queryCtx, cancel := analyticsQueryContext(ctx)
+	defer cancel()
+	rows, err := DB.QueryContext(queryCtx, `
 		SELECT id, toUnixTimestamp(timestamp), section, client_ip, country, method, path, status_code, `+normalizedActionSQL()+`, user_agent,
 		       rule_id, rule_name, score, latency_ms, request_id, user_agent_family, metadata
 		FROM section_events `+where+`
@@ -784,6 +890,10 @@ func GetSecurityAnalyticsEvents(q WAFAnalyticsQuery) (WAFAnalyticsEventsPage, er
 }
 
 func GetSecurityAnalyticsEvent(id string) (*WAFAnalyticsEvent, error) {
+	return GetSecurityAnalyticsEventContext(context.Background(), id)
+}
+
+func GetSecurityAnalyticsEventContext(ctx context.Context, id string) (*WAFAnalyticsEvent, error) {
 	if DB == nil {
 		return nil, nil
 	}
@@ -798,7 +908,9 @@ func GetSecurityAnalyticsEvent(id string) (*WAFAnalyticsEvent, error) {
 		args = append(args, section)
 	}
 	args = append(args, id)
-	row := DB.QueryRow(`
+	queryCtx, cancel := analyticsQueryContext(ctx)
+	defer cancel()
+	row := DB.QueryRowContext(queryCtx, `
 		SELECT id, toUnixTimestamp(timestamp), section, client_ip, country, method, path, status_code, `+normalizedActionSQL()+`, user_agent,
 		       rule_id, rule_name, score, latency_ms, request_id, user_agent_family, metadata
 		FROM section_events
@@ -841,6 +953,10 @@ func scanSecurityAnalyticsEvent(row sqlScanner) (WAFAnalyticsEvent, error) {
 }
 
 func getSecurityAnalyticsHealth(q WAFAnalyticsQuery) WAFAnalyticsHealth {
+	return getSecurityAnalyticsHealthContext(context.Background(), q)
+}
+
+func getSecurityAnalyticsHealthContext(ctx context.Context, q WAFAnalyticsQuery) WAFAnalyticsHealth {
 	health := WAFAnalyticsHealth{
 		DBAvailable:     DB != nil,
 		DroppedEvents:   DroppedEvents(),
@@ -865,14 +981,16 @@ func getSecurityAnalyticsHealth(q WAFAnalyticsQuery) WAFAnalyticsHealth {
 		histArgs = append(histArgs, sec)
 	}
 
-	var allTimeCount uint64
 	var allTimeLast uint32
-	histQuery := `SELECT count(), toUnixTimestamp(max(timestamp)) FROM section_events WHERE section IN (` + strings.Join(placeholders, ", ") + `)`
-	if err := DB.QueryRow(histQuery, histArgs...).Scan(&allTimeCount, &allTimeLast); err != nil {
+	histQuery := `SELECT toUnixTimestamp(max(timestamp)) FROM section_events WHERE section IN (` + strings.Join(placeholders, ", ") + `)`
+	histCtx, histCancel := analyticsQueryContext(ctx)
+	err := DB.QueryRowContext(histCtx, histQuery, histArgs...).Scan(&allTimeLast)
+	histCancel()
+	if err != nil {
 		health.Message = "Unable to read security analytics freshness"
 		return health
 	}
-	if allTimeCount == 0 || allTimeLast == 0 {
+	if allTimeLast == 0 {
 		health.FreshnessStatus = "empty"
 		health.Message = "No security events have been recorded yet"
 		return health
@@ -887,14 +1005,16 @@ func getSecurityAnalyticsHealth(q WAFAnalyticsQuery) WAFAnalyticsHealth {
 		return health
 	}
 
-	var windowCount uint64
 	var windowLast uint32
-	if err := DB.QueryRow(`SELECT count(), toUnixTimestamp(max(timestamp)) FROM section_events `+where, args...).Scan(&windowCount, &windowLast); err != nil {
+	windowCtx, windowCancel := analyticsQueryContext(ctx)
+	err = DB.QueryRowContext(windowCtx, `SELECT toUnixTimestamp(max(timestamp)) FROM section_events `+where, args...).Scan(&windowLast)
+	windowCancel()
+	if err != nil {
 		health.Message = "Unable to read security analytics freshness"
 		return health
 	}
 
-	if windowCount == 0 || windowLast == 0 {
+	if windowLast == 0 {
 		health.FreshnessStatus = "stale"
 		lag := time.Since(time.Unix(int64(allTimeLast), 0).UTC())
 		days := int(lag.Hours() / 24)

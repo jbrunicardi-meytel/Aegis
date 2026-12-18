@@ -205,7 +205,7 @@ export const TrafficEventsPage: React.FC<TrafficEventsPageProps> = ({ onNavigate
   const [loading, setLoading] = useState<boolean>(true);
   const [notification, setNotification] = useState<{ kind: 'success' | 'error'; message: string } | null>(null);
 
-  const [timeWindow, setTimeWindow] = useState<string>('24h');
+  const [timeWindow, setTimeWindow] = useState<string>('1h');
   const [customSince, setCustomSince] = useState<string>('');
   const [customUntil, setCustomUntil] = useState<string>('');
   const [showTimeModal, setShowTimeModal] = useState<boolean>(false);
@@ -241,7 +241,7 @@ export const TrafficEventsPage: React.FC<TrafficEventsPageProps> = ({ onNavigate
     setLoading(true);
     try {
       const query: Record<string, any> = {
-        window: timeWindow === 'custom' ? '24h' : timeWindow,
+        window: timeWindow === 'custom' ? '1h' : timeWindow,
         ...activeFilters,
       };
       if (timeWindow === 'custom' && customSince) {

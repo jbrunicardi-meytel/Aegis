@@ -1,9 +1,11 @@
 package handlers
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/divinelabio/aegis/internal/infra/storage"
 )
@@ -21,7 +23,9 @@ func (h *Handler) HandleTrafficEvents(w http.ResponseWriter, r *http.Request) {
 	}
 	switch path {
 	case "", "dashboard":
-		dashboard, err := storage.GetCachedTrafficEventsDashboard(query)
+		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Minute)
+		defer cancel()
+		dashboard, err := storage.GetCachedTrafficEventsDashboardContext(ctx, query)
 		if err != nil {
 			if isTrafficEventsRequestError(err) {
 				http.Error(w, err.Error(), http.StatusBadRequest)
@@ -34,7 +38,9 @@ func (h *Handler) HandleTrafficEvents(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]interface{}{"success": true, "dashboard": dashboard})
 	case "events":
-		page, err := storage.GetTrafficEvents(query)
+		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Minute)
+		defer cancel()
+		page, err := storage.GetTrafficEventsContext(ctx, query)
 		if err != nil {
 			if isTrafficEventsRequestError(err) {
 				http.Error(w, err.Error(), http.StatusBadRequest)
@@ -81,7 +87,7 @@ func trafficEventsQueryFromRequest(r *http.Request) (storage.TrafficEventsQuery,
 		Limit:       storage.NormalizeWAFLimit(parseInt(values.Get("limit"), 50), 50, 500),
 	}
 	if query.Window == "" {
-		query.Window = "24h"
+		query.Window = "1h"
 	}
 	if err := storage.ValidateWindow(query.Window); err != nil {
 		return query, err

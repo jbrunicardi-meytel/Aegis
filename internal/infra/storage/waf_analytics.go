@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"fmt"
@@ -260,6 +261,10 @@ type WAFAnalyticsDashboard struct {
 }
 
 func GetWAFAnalyticsSummary(q WAFAnalyticsQuery) (WAFAnalyticsSummary, error) {
+	return GetWAFAnalyticsSummaryContext(context.Background(), q)
+}
+
+func GetWAFAnalyticsSummaryContext(ctx context.Context, q WAFAnalyticsQuery) (WAFAnalyticsSummary, error) {
 	summary := WAFAnalyticsSummary{
 		Window:        defaultWindow(q.Window),
 		DroppedEvents: WAFDroppedEvents(),
@@ -271,7 +276,9 @@ func GetWAFAnalyticsSummary(q WAFAnalyticsQuery) (WAFAnalyticsSummary, error) {
 	if err != nil {
 		return summary, err
 	}
-	row := DB.QueryRow(`
+	queryCtx, cancel := analyticsQueryContext(ctx)
+	defer cancel()
+	row := DB.QueryRowContext(queryCtx, `
 		SELECT
 			count(),
 			countIf(`+normalizedActionSQL()+` = 'block'),
@@ -310,6 +317,10 @@ func GetWAFAnalyticsSummary(q WAFAnalyticsQuery) (WAFAnalyticsSummary, error) {
 }
 
 func GetWAFAnalyticsTimeseries(q WAFAnalyticsQuery) ([]WAFTimeseriesPoint, error) {
+	return GetWAFAnalyticsTimeseriesContext(context.Background(), q)
+}
+
+func GetWAFAnalyticsTimeseriesContext(ctx context.Context, q WAFAnalyticsQuery) ([]WAFTimeseriesPoint, error) {
 	if DB == nil {
 		return []WAFTimeseriesPoint{}, nil
 	}
@@ -321,7 +332,9 @@ func GetWAFAnalyticsTimeseries(q WAFAnalyticsQuery) ([]WAFTimeseriesPoint, error
 	if err != nil {
 		return nil, err
 	}
-	rows, err := DB.Query(`
+	queryCtx, cancel := analyticsQueryContext(ctx)
+	defer cancel()
+	rows, err := DB.QueryContext(queryCtx, `
 		SELECT
 			toUnixTimestamp(bucket),
 			action,
@@ -438,6 +451,10 @@ func GetWAFAnalyticsTimeseries(q WAFAnalyticsQuery) ([]WAFTimeseriesPoint, error
 }
 
 func GetWAFAnalyticsBreakdown(q WAFAnalyticsQuery, dimension string) ([]WAFBreakdownItem, error) {
+	return GetWAFAnalyticsBreakdownContext(context.Background(), q, dimension)
+}
+
+func GetWAFAnalyticsBreakdownContext(ctx context.Context, q WAFAnalyticsQuery, dimension string) ([]WAFBreakdownItem, error) {
 	dimension = strings.ToLower(strings.TrimSpace(dimension))
 	if err := ValidateWAFBreakdownDimension(dimension); err != nil {
 		return nil, err
@@ -447,9 +464,9 @@ func GetWAFAnalyticsBreakdown(q WAFAnalyticsQuery, dimension string) ([]WAFBreak
 	}
 	switch dimension {
 	case "categories":
-		return getWAFArrayMetadataBreakdown(q, "categories")
+		return getWAFArrayMetadataBreakdownContext(ctx, q, "categories")
 	case "severities":
-		return getWAFArrayMetadataBreakdown(q, "severities")
+		return getWAFArrayMetadataBreakdownContext(ctx, q, "severities")
 	}
 	where, args, err := buildWAFAnalyticsWhere(q)
 	if err != nil {
@@ -458,7 +475,9 @@ func GetWAFAnalyticsBreakdown(q WAFAnalyticsQuery, dimension string) ([]WAFBreak
 	expr, labelExpr := wafBreakdownExpression(dimension)
 	limit := NormalizeWAFLimit(q.Limit, 10, 100)
 	args = append(args, limit)
-	rows, err := DB.Query(fmt.Sprintf(`
+	queryCtx, cancel := analyticsQueryContext(ctx)
+	defer cancel()
+	rows, err := DB.QueryContext(queryCtx, fmt.Sprintf(`
 		SELECT
 			%s AS key,
 			%s AS label,
@@ -510,6 +529,10 @@ func GetWAFAnalyticsBreakdown(q WAFAnalyticsQuery, dimension string) ([]WAFBreak
 }
 
 func GetWAFAnomalyScoreBands(q WAFAnalyticsQuery) ([]WAFBreakdownItem, error) {
+	return GetWAFAnomalyScoreBandsContext(context.Background(), q)
+}
+
+func GetWAFAnomalyScoreBandsContext(ctx context.Context, q WAFAnalyticsQuery) ([]WAFBreakdownItem, error) {
 	if DB == nil {
 		return []WAFBreakdownItem{}, nil
 	}
@@ -517,7 +540,9 @@ func GetWAFAnomalyScoreBands(q WAFAnalyticsQuery) ([]WAFBreakdownItem, error) {
 	if err != nil {
 		return nil, err
 	}
-	rows, err := DB.Query(`
+	queryCtx, cancel := analyticsQueryContext(ctx)
+	defer cancel()
+	rows, err := DB.QueryContext(queryCtx, `
 		SELECT band_key, band_label, count(), countIf(action = 'block'), countIf(action = 'detect')
 		FROM (
 			SELECT
@@ -581,7 +606,9 @@ func GetWAFInspectionCoverage(q WAFAnalyticsQuery, health WAFAnalyticsHealth) (W
 	if err != nil {
 		return coverage, err
 	}
-	row := DB.QueryRow(`
+	queryCtx, cancel := analyticsQueryContext(context.Background())
+	defer cancel()
+	row := DB.QueryRowContext(queryCtx, `
 		SELECT
 			count(),
 			countIf(lower(JSONExtractString(metadata, 'response_inspected')) IN ('true', '1', 'yes')),
@@ -606,6 +633,10 @@ func GetWAFInspectionCoverage(q WAFAnalyticsQuery, health WAFAnalyticsHealth) (W
 }
 
 func GetWAFAnalyticsEvents(q WAFAnalyticsQuery) (WAFAnalyticsEventsPage, error) {
+	return GetWAFAnalyticsEventsContext(context.Background(), q)
+}
+
+func GetWAFAnalyticsEventsContext(ctx context.Context, q WAFAnalyticsQuery) (WAFAnalyticsEventsPage, error) {
 	page := WAFAnalyticsEventsPage{Events: []WAFAnalyticsEvent{}}
 	if DB == nil {
 		return page, nil
@@ -633,7 +664,9 @@ func GetWAFAnalyticsEvents(q WAFAnalyticsQuery) (WAFAnalyticsEventsPage, error) 
 		order = "ASC"
 	}
 	args = append(args, q.Limit)
-	rows, err := DB.Query(`
+	queryCtx, cancel := analyticsQueryContext(ctx)
+	defer cancel()
+	rows, err := DB.QueryContext(queryCtx, `
 		SELECT id, toUnixTimestamp(timestamp), client_ip, country, method, path, status_code, `+normalizedActionSQL()+`, user_agent,
 		       rule_id, rule_name, score, latency_ms, request_id, user_agent_family, metadata
 		FROM section_events `+where+`
@@ -670,7 +703,9 @@ func GetWAFAnalyticsEvent(id string) (*WAFAnalyticsEvent, error) {
 	if id == "" {
 		return nil, fmt.Errorf("missing event id")
 	}
-	row := DB.QueryRow(`
+	queryCtx, cancel := analyticsQueryContext(context.Background())
+	defer cancel()
+	row := DB.QueryRowContext(queryCtx, `
 		SELECT id, toUnixTimestamp(timestamp), client_ip, country, method, path, status_code, `+normalizedActionSQL()+`, user_agent,
 		       rule_id, rule_name, score, latency_ms, request_id, user_agent_family, metadata
 		FROM section_events
@@ -697,17 +732,18 @@ func GetWAFAnalyticsHealth() WAFAnalyticsHealth {
 		return health
 	}
 	health.Message = "No WAF analytics events have been recorded yet"
-	var count uint64
 	var last uint32
-	err := DB.QueryRow(`
-		SELECT count(), toUnixTimestamp(max(timestamp))
+	queryCtx, cancel := analyticsQueryContext(context.Background())
+	defer cancel()
+	err := DB.QueryRowContext(queryCtx, `
+		SELECT toUnixTimestamp(max(timestamp))
 		FROM section_events
-		WHERE section = 'waf_core'`).Scan(&count, &last)
+		WHERE section = 'waf_core'`).Scan(&last)
 	if err != nil {
 		health.Message = "Unable to read WAF analytics freshness"
 		return health
 	}
-	if count == 0 || last == 0 {
+	if last == 0 {
 		health.FreshnessStatus = "empty"
 		return health
 	}
@@ -1036,13 +1072,24 @@ func wafBreakdownExpression(dimension string) (string, string) {
 }
 
 func getWAFArrayMetadataBreakdown(q WAFAnalyticsQuery, metadataKey string) ([]WAFBreakdownItem, error) {
+	return getWAFArrayMetadataBreakdownContext(context.Background(), q, metadataKey)
+}
+
+func getWAFArrayMetadataBreakdownContext(ctx context.Context, q WAFAnalyticsQuery, metadataKey string) ([]WAFBreakdownItem, error) {
+	if DB == nil {
+		return []WAFBreakdownItem{}, nil
+	}
 	where, args, err := buildWAFAnalyticsWhere(q)
 	if err != nil {
 		return nil, err
 	}
-	rows, err := DB.Query(`
-		SELECT `+normalizedActionSQL()+`, toUnixTimestamp(timestamp), score, latency_ms, JSONExtractString(metadata, '`+metadataKey+`')
-		FROM section_events `+where, args...)
+	queryCtx, cancel := analyticsQueryContext(ctx)
+	defer cancel()
+	rows, err := DB.QueryContext(queryCtx, `
+		SELECT `+normalizedActionSQL()+` AS norm_action, COALESCE(metadata, '') AS raw_metadata,
+		       count(), toUnixTimestamp(max(timestamp)), COALESCE(SUM(score), 0), COALESCE(SUM(latency_ms), 0)
+		FROM section_events `+where+`
+		GROUP BY norm_action, raw_metadata`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -1051,14 +1098,16 @@ func getWAFArrayMetadataBreakdown(q WAFAnalyticsQuery, metadataKey string) ([]WA
 	items := map[string]*WAFBreakdownItem{}
 	var total int64
 	for rows.Next() {
-		var action, rawValues string
+		var action, rawMetadata string
+		var groupCount uint64
 		var ts uint32
-		var score int32
-		var latency int64
-		if err := rows.Scan(&action, &ts, &score, &latency, &rawValues); err != nil {
+		var scoreSum, latencySum int64
+		if err := rows.Scan(&action, &rawMetadata, &groupCount, &ts, &scoreSum, &latencySum); err != nil {
 			return nil, err
 		}
-		for _, value := range parseStringJSONArray(rawValues) {
+		metadata := map[string]string{}
+		_ = json.Unmarshal([]byte(rawMetadata), &metadata)
+		for _, value := range parseStringJSONArray(metadata[metadataKey]) {
 			key := strings.ToLower(strings.TrimSpace(value))
 			if key == "" {
 				continue
@@ -1068,19 +1117,19 @@ func getWAFArrayMetadataBreakdown(q WAFAnalyticsQuery, metadataKey string) ([]WA
 				item = &WAFBreakdownItem{Key: key, Label: formatWAFBreakdownLabel(metadataKey, key)}
 				items[key] = item
 			}
-			item.Count++
+			item.Count += int64(groupCount)
 			if action == "block" {
-				item.Blocked++
+				item.Blocked += int64(groupCount)
 			}
 			if action == "detect" {
-				item.Detected++
+				item.Detected += int64(groupCount)
 			}
 			if int64(ts) > item.LastSeen {
 				item.LastSeen = int64(ts)
 			}
-			item.AvgScore += float64(score)
-			item.AvgLatencyMs += float64(latency)
-			total++
+			item.AvgScore += float64(scoreSum)
+			item.AvgLatencyMs += float64(latencySum)
+			total += int64(groupCount)
 		}
 	}
 	if err := rows.Err(); err != nil {
@@ -1100,7 +1149,12 @@ func getWAFArrayMetadataBreakdown(q WAFAnalyticsQuery, metadataKey string) ([]WA
 		}
 		out = append(out, *item)
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Count > out[j].Count })
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Count == out[j].Count {
+			return out[i].Label < out[j].Label
+		}
+		return out[i].Count > out[j].Count
+	})
 	limit := NormalizeWAFLimit(q.Limit, 10, 100)
 	if len(out) > limit {
 		out = out[:limit]

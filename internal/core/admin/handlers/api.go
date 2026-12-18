@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -97,7 +98,7 @@ func (h *Handler) HandleLogs(w http.ResponseWriter, r *http.Request) {
 
 	window := strings.TrimSpace(r.URL.Query().Get("window"))
 	if window == "" {
-		window = "24h"
+		window = "1h"
 	}
 	typeFilter := strings.TrimSpace(r.URL.Query().Get("type"))
 	limitStr := strings.TrimSpace(r.URL.Query().Get("limit"))
@@ -177,7 +178,9 @@ func (h *Handler) HandleLogs(w http.ResponseWriter, r *http.Request) {
 		query.Cursor = cursor
 	}
 
-	page, err := storage.GetSecurityAnalyticsEvents(query)
+	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Minute)
+	defer cancel()
+	page, err := storage.GetSecurityAnalyticsEventsContext(ctx, query)
 	if err != nil || len(page.Events) == 0 {
 		json.NewEncoder(w).Encode(map[string]interface{}{
 			"logs":        []interface{}{},

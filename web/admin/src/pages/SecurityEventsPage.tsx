@@ -114,7 +114,7 @@ function formatPercent(value: number | undefined): string {
   return `${Math.max(0, Number(value) || 0).toFixed(1)}%`;
 }
 
-function timeRangeLabel(window = '24h'): string {
+function timeRangeLabel(window = '1h'): string {
   const labels: Record<string, string> = {
     '15m': 'Last 15 minutes',
     '1h': 'Last hour',
@@ -260,7 +260,7 @@ export const SecurityEventsPage: React.FC<SecurityEventsPageProps> = ({ onNaviga
   const [dashboard, setDashboard] = useState<SecurityDashboardData | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
   const [refreshing, setRefreshing] = useState<boolean>(false);
-  const [timeWindow, setTimeWindow] = useState<string>('24h');
+  const [timeWindow, setTimeWindow] = useState<string>('1h');
   const [activeFilters, setActiveFilters] = useState<Record<string, string>>({});
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [selectedSection, setSelectedSection] = useState<string>('waf_core');

@@ -1,10 +1,12 @@
 package handlers
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/divinelabio/aegis/internal/edition"
 	"github.com/divinelabio/aegis/internal/infra/storage"
@@ -22,7 +24,9 @@ func (h *Handler) HandleSecurityDashboard(w http.ResponseWriter, r *http.Request
 	path := strings.Trim(strings.TrimPrefix(r.URL.Path, "/api/security/dashboard"), "/")
 	if strings.HasPrefix(path, "events/") {
 		id := strings.TrimPrefix(path, "events/")
-		event, err := storage.GetSecurityAnalyticsEvent(id)
+		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Minute)
+		defer cancel()
+		event, err := storage.GetSecurityAnalyticsEventContext(ctx, id)
 		if err != nil {
 			h.JSONError(w, err.Error(), http.StatusBadRequest)
 			return
@@ -50,7 +54,9 @@ func (h *Handler) HandleSecurityDashboard(w http.ResponseWriter, r *http.Request
 	if query.Section != "" && !h.isSectionEntitled(query.Section) {
 		query.Section = ""
 	}
-	dashboard, err := storage.GetSecurityAnalyticsDashboard(query)
+	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Minute)
+	defer cancel()
+	dashboard, err := storage.GetCachedSecurityAnalyticsDashboardContext(ctx, query)
 	if err != nil {
 		if h.Logger != nil {
 			h.Logger.Error("Unable to load security analytics", zap.Error(err))
@@ -114,20 +120,20 @@ func (h *Handler) filterDashboardByEntitlements(dashboard *storage.WAFAnalyticsD
 func securityDashboardQuery(r *http.Request) (storage.WAFAnalyticsQuery, error) {
 	values := r.URL.Query()
 	query := storage.WAFAnalyticsQuery{
-		Window:       values.Get("window"),
-		Interval:     values.Get("interval"),
-		Section:      values.Get("section"),
-		Action:       values.Get("action"),
-		Category:     values.Get("category"),
-		RuleID:       values.Get("rule_id"),
-		IP:           values.Get("ip"),
-		Path:         values.Get("path"),
-		Method:       values.Get("method"),
-		Host:         values.Get("host"),
-		Country:      values.Get("country"),
-		Status:       values.Get("status"),
-		Severity:     values.Get("severity"),
-		MatchedField: values.Get("matched_field"),
+		Window:          values.Get("window"),
+		Interval:        values.Get("interval"),
+		Section:         values.Get("section"),
+		Action:          values.Get("action"),
+		Category:        values.Get("category"),
+		RuleID:          values.Get("rule_id"),
+		IP:              values.Get("ip"),
+		Path:            values.Get("path"),
+		Method:          values.Get("method"),
+		Host:            values.Get("host"),
+		Country:         values.Get("country"),
+		Status:          values.Get("status"),
+		Severity:        values.Get("severity"),
+		MatchedField:    values.Get("matched_field"),
 		UserAgent:       values.Get("user_agent"),
 		UserAgentFamily: values.Get("user_agent_family"),
 		RequestID:       values.Get("request_id"),
@@ -153,7 +159,7 @@ func securityDashboardQuery(r *http.Request) (storage.WAFAnalyticsQuery, error) 
 	}
 	query.Limit = storage.NormalizeWAFLimit(query.Limit, 50, 500)
 	if query.Window == "" {
-		query.Window = "24h"
+		query.Window = "1h"
 	}
 	if err := storage.ValidateWindow(query.Window); err != nil {
 		return query, err
